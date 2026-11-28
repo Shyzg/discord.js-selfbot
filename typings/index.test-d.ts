@@ -121,6 +121,7 @@ import {
   GuildTemplate,
   type GuildTextBasedChannel,
   GuildTextThreadManager,
+  InternalDiscordGatewayAdapterCreator,
   Invite,
   MediaChannel,
   MediaGalleryComponentData,
@@ -1836,6 +1837,14 @@ declare const h264: AsyncIterable<Buffer>;
     expectType<StreamViewer>(viewer.stop());
     expectType<string | null>(viewer.voicePrivacyCode);
   });
+  // DM and group DM calls: voice through @discordjs/voice, and Go Live.
+  expectType<InternalDiscordGatewayAdapterCreator>(dmChannel.voiceAdapterCreator);
+  expectType<Promise<StreamBroadcast>>(client.streams.goLive(dmChannel));
+  dmChannel.call?.voiceStates.forEach(state => {
+    expectType<string | null>(state.streamKey);
+    if (state.streamKey) expectType<Promise<StreamViewer>>(client.streams.watch(state));
+  });
+  client.streams.goLive(voiceChannel).then(broadcast => expectType<Guild | null>(broadcast.guild));
   client.on('streamDelete', (stream, reason) => {
     expectType<GoLiveStream>(stream);
     expectType<string | null>(reason);

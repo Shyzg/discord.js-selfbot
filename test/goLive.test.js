@@ -537,7 +537,7 @@ test('watch opens another member’s stream, relays its frames, and stop leaves 
   assert.equal(ownerState.streamKey, 'guild:10:11:2');
   assert.equal(client.guilds.cache.get('10').voiceStates.cache.get('1').streamKey, null);
   await assert.rejects(client.streams.watch('guild:10:11:1'), { code: 'StreamWatchOwn' });
-  await assert.rejects(client.streams.watch('call:5:2'), { code: 'StreamTypeUnsupported' });
+  await assert.rejects(client.streams.watch('test:2'), { code: 'StreamTypeUnsupported' });
 
   const watching = client.streams.watch(ownerState);
   await tick();

@@ -53,6 +53,8 @@ class VoiceStateUpdate extends Action {
 
   handleCall(data) {
     const client = this.client;
+    // The client user's own state drives a DM voice connection, even before CALL_CREATE caches the call.
+    if (data.user_id === client.user?.id) client.voice.onCallVoiceStateUpdate(data);
     // A leave carries no channel: find the call the user was in.
     const call = client.calls.get(data.channel_id) ?? client.calls.find(cached => cached.voiceStates.has(data.user_id));
     if (!call) return;

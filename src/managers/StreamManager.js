@@ -1,7 +1,7 @@
 'use strict';
 
 const { Collection } = require('@discordjs/collection');
-const { PermissionFlagsBits } = require('discord-api-types/v10');
+const { ChannelType, PermissionFlagsBits } = require('discord-api-types/v10');
 const { clearTimeout, setTimeout } = require('node:timers');
 const BaseManager = require('./BaseManager');
 const { loadDavey } = require('../client/voice/media/Dave');
@@ -59,8 +59,9 @@ class StreamManager extends BaseManager {
    */
 
   /**
-   * Goes live in a guild voice channel the client user is connected to. Play video on the returned broadcast.
-   * @param {GuildVoiceChannelResolvable} channel The voice channel
+   * Goes live in a guild voice channel, or in a DM or group DM call, the client user is connected to. Play video on
+   * the returned broadcast.
+   * @param {GuildVoiceChannelResolvable|DMChannel|PartialGroupDMChannel|Snowflake} channel The voice channel or call
    * @param {GoLiveOptions} [options={}] The video options
    * @returns {Promise<StreamBroadcast>}
    * @example
@@ -71,29 +72,36 @@ class StreamManager extends BaseManager {
    * broadcast.end();
    */
   async goLive(channel, { width = 1280, height = 720, fps = 30, maxBitrate = 2_500_000, preferredRegion = null } = {}) {
-    const { voiceChannel, sessionId } = this._voiceConnection(channel);
-    const permissions = voiceChannel.permissionsFor(this.client.user);
-    if (permissions && !permissions.has(PermissionFlagsBits.Stream)) {
-      throw new DiscordjsError(ErrorCodes.StreamMissingPermission);
+    const target = this._voiceConnection(channel);
+    if (target.type === 'guild') {
+      const permissions = target.channel.permissionsFor(this.client.user);
+      if (permissions && !permissions.has(PermissionFlagsBits.Stream)) {
+        throw new DiscordjsError(ErrorCodes.StreamMissingPermission);
+      }
     }
     const davey = this._loadDavey();
-    const { guild } = voiceChannel;
     const key = GoLiveStream.formatKey({
-      type: 'guild',
-      guildId: guild.id,
-      channelId: voiceChannel.id,
+      type: target.type,
+      guildId: target.guild?.id ?? null,
+      channelId: target.channel.id,
       ownerId: this.client.user.id,
     });
-    const { created, server } = await this._request(guild, key, {
+    const { created, server } = await this._request(target.guild, key, {
       op: StreamOpcodes.Create,
-      d: { type: 'guild', guild_id: guild.id, channel_id: voiceChannel.id, preferred_region: preferredRegion },
+      d: {
+        type: target.type,
+        guild_id: target.guild?.id ?? null,
+        channel_id: target.channel.id,
+        preferred_region: preferredRegion,
+      },
     });
     return this._open(
       new StreamBroadcast(this, {
         key,
-        guild,
+        guild: target.guild,
+        channelId: target.channel.id,
         rtcServerId: created.rtc_server_id,
-        sessionId,
+        sessionId: target.sessionId,
         davey,
         video: { width, height, fps, maxBitrate },
       }),
@@ -102,9 +110,10 @@ class StreamManager extends BaseManager {
   }
 
   /**
-   * Watches another member's Go Live stream in a guild voice channel the client user is connected to. Its frames
-   * arrive as `frame` events on the returned viewer.
-   * @param {GoLiveStream|VoiceState|string} stream The stream, the streaming member's voice state, or the stream key
+   * Watches another user's Go Live stream in a guild voice channel, or in a DM or group DM call, the client user is
+   * connected to. Its frames arrive as `frame` events on the returned viewer.
+   * @param {GoLiveStream|VoiceState|CallVoiceState|string} stream The stream, the streaming user's voice state, or the
+   * stream key
    * @returns {Promise<StreamViewer>}
    * @example
    * const viewer = await client.streams.watch(member.voice);
@@ -113,16 +122,23 @@ class StreamManager extends BaseManager {
   async watch(stream) {
     const key = this._resolveKey(stream);
     const parts = GoLiveStream.parseKey(key);
-    if (parts.type !== 'guild') throw new DiscordjsError(ErrorCodes.StreamTypeUnsupported, parts.type);
+    if (parts.type === 'test') throw new DiscordjsError(ErrorCodes.StreamTypeUnsupported, parts.type);
     if (parts.ownerId === this.client.user.id) throw new DiscordjsError(ErrorCodes.StreamWatchOwn);
-    const { voiceChannel, sessionId } = this._voiceConnection(parts.channelId);
+    const target = this._voiceConnection(parts.channelId);
     const davey = this._loadDavey();
-    const { created, server } = await this._request(voiceChannel.guild, key, {
+    const { created, server } = await this._request(target.guild, key, {
       op: StreamOpcodes.Watch,
       d: { stream_key: key },
     });
     return this._open(
-      new StreamViewer(this, { key, guild: voiceChannel.guild, rtcServerId: created.rtc_server_id, sessionId, davey }),
+      new StreamViewer(this, {
+        key,
+        guild: target.guild,
+        channelId: target.channel.id,
+        rtcServerId: created.rtc_server_id,
+        sessionId: target.sessionId,
+        davey,
+      }),
       server,
     );
   }
@@ -143,20 +159,33 @@ class StreamManager extends BaseManager {
     if (typeof stream === 'string') return stream;
     if (stream instanceof GoLiveStream) return stream.key;
     const key = stream?.streamKey;
-    if (!key) throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'stream', 'Stream, a streaming VoiceState or a key');
+    if (!key) {
+      throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'stream', 'GoLiveStream, a streaming voice state or a key');
+    }
     return key;
   }
 
+  /**
+   * Finds where the client user's voice is: a guild voice channel, or a DM or group DM call.
+   * @param {GuildVoiceChannelResolvable|DMChannel|PartialGroupDMChannel|Snowflake} channel The channel
+   * @returns {{ channel: Channel, guild: ?Guild, sessionId: string, type: string }}
+   * @private
+   */
   _voiceConnection(channel) {
-    const voiceChannel = this.client.channels.resolve(channel);
-    if (!VoiceBasedChannelTypes.includes(voiceChannel?.type) || !voiceChannel.guild) {
-      throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'channel', 'guild voice channel');
+    const resolved = this.client.channels.resolve(channel);
+    if (VoiceBasedChannelTypes.includes(resolved?.type) && resolved.guild) {
+      const state = resolved.guild.voiceStates.cache.get(this.client.user.id);
+      if (state?.channelId !== resolved.id || !state.sessionId) {
+        throw new DiscordjsError(ErrorCodes.StreamNotInVoiceChannel);
+      }
+      return { channel: resolved, guild: resolved.guild, sessionId: state.sessionId, type: 'guild' };
     }
-    const state = voiceChannel.guild.voiceStates.cache.get(this.client.user.id);
-    if (state?.channelId !== voiceChannel.id || !state.sessionId) {
-      throw new DiscordjsError(ErrorCodes.StreamNotInVoiceChannel);
+    if (resolved?.type === ChannelType.DM || resolved?.type === ChannelType.GroupDM) {
+      const state = this.client.calls.get(resolved.id)?.voiceStates.get(this.client.user.id);
+      if (!state?.sessionId) throw new DiscordjsError(ErrorCodes.StreamNotInVoiceChannel);
+      return { channel: resolved, guild: null, sessionId: state.sessionId, type: 'call' };
     }
-    return { voiceChannel, sessionId: state.sessionId };
+    throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'channel', 'voice channel, DM or group DM');
   }
 
   _loadDavey() {
@@ -188,15 +217,16 @@ class StreamManager extends BaseManager {
   }
 
   _send(guild, payload) {
-    const shard = guild.shard;
+    // Calls have no guild; user accounts run one shard.
+    const shard = guild?.shard ?? this.client.ws.shards.first();
     Promise.resolve(shard.send(payload)).catch(error => {
-      if (!this.client.ws.destroyed) this.client.emit(Events.ShardError, error, guild.shardId);
+      if (!this.client.ws.destroyed) this.client.emit(Events.ShardError, error, shard.id);
     });
   }
 
   /**
    * Sends a stream op and waits for STREAM_CREATE and STREAM_SERVER_UPDATE (in either order) or STREAM_DELETE.
-   * @param {Guild} guild The guild
+   * @param {?Guild} guild The guild, or `null` for a call
    * @param {string} key The stream key
    * @param {Object} payload The op
    * @returns {Promise<{ created: Object, server: Object }>}

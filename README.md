@@ -16,9 +16,9 @@
 - Op-37 guild member list fetching and large-guild subscriptions, and group DM messaging
 - Friends and friend requests, friend presences, joining through invites, private notes, read state, and your real status across sessions
 - Synced account settings: status and custom status on every device
-- DM and group DM calls: who is in them, who is being rung, ringing and declining
+- DM and group DM calls: who is in them, who is being rung, ringing and declining, and joining their voice
 - Other bots' slash commands, buttons, select menus and modals
-- Go Live in guild voice channels: stream H264 video, and watch other members' streams
+- Go Live in guild voice channels and DM calls: stream H264 video, and watch other people's streams
 
 ## Installation
 
@@ -144,7 +144,7 @@ client.on(Events.UserSettingsUpdate, (oldSettings, newSettings) => {
 
 ### DM and group DM calls
 
-`client.calls` tracks the calls in your DMs and group DMs: who is in them and who is being rung. `ring()`, `stopRinging()` and `setRegion()` only work while a call is active. Joining a call's voice is not supported: there is no voice adapter for DMs. Voice channels in guilds do work (see below).
+`client.calls` tracks the calls in your DMs and group DMs: who is in them and who is being rung. `ring()`, `stopRinging()` and `setRegion()` only work while a call is active. To join a call's voice, see below. Joining starts the call without ringing anyone; use `ring()` for that.
 
 ```js
 client.on(Events.CallCreate, call => console.log(`call in ${call.channelId}, ringing ${call.ringing.length}`));
@@ -160,7 +160,7 @@ await dmChannel.call?.stopRinging(); // decline an incoming call
 
 ### Voice channels
 
-Voice in guild voice channels goes through [`@discordjs/voice`](https://www.npmjs.com/package/@discordjs/voice) with `guild.voiceAdapterCreator`, as in discord.js.
+Voice goes through [`@discordjs/voice`](https://www.npmjs.com/package/@discordjs/voice): in guild voice channels with `guild.voiceAdapterCreator`, as in discord.js, and in DM and group DM calls with the channel's `voiceAdapterCreator`.
 
 Discord only accepts end-to-end encrypted voice (DAVE), and closes any other voice connection with code 4017. Use `@discordjs/voice` 0.19.1 or newer, which installs the DAVE library `@snazzah/davey` for you:
 
@@ -176,13 +176,16 @@ const connection = joinVoiceChannel({
   adapterCreator: channel.guild.voiceAdapterCreator,
 });
 await entersState(connection, VoiceConnectionStatus.Ready, 30_000);
+
+// A DM or group DM call has no guild: give its channel id as the guildId too
+joinVoiceChannel({ channelId: dm.id, guildId: dm.id, adapterCreator: dm.voiceAdapterCreator });
 ```
 
 Running several accounts in one process? Give each account its own `group` in `joinVoiceChannel`. Otherwise it returns the connection of the account that joined that guild first.
 
 ### Go Live
 
-`client.streams` goes live in a guild voice channel, or watches someone else's stream there. Both need:
+`client.streams` goes live in a guild voice channel or a DM call, or watches someone else's stream there. Both need:
 
 - a voice connection in that channel first (see above);
 - the DAVE library `@snazzah/davey` installed next to this package (`npm install @snazzah/davey`), even if `@discordjs/voice` already brought it in.
@@ -209,11 +212,10 @@ viewer.on('frame', ({ frame }) => ffplay.stdin.write(frame));
 viewer.stop();
 ```
 
-`voiceState.streaming` and `voiceState.streamKey` show who is live. `client.streams.fetchPreview(voiceState)` returns a stream's preview image, and `client.streams.cache` holds the streams this session created or watches.
+`voiceState.streaming` and `voiceState.streamKey` show who is live, and so do the voice states of a call (`dm.call.voiceStates`), which `watch()` also takes. `client.streams.fetchPreview(voiceState)` returns a stream's preview image, and `client.streams.cache` holds the streams this session created or watches.
 
 Limits:
 
-- Only guild streams are supported, not DM call streams.
 - Video is H264, one layer, at a constant frame rate, with no stream audio.
 - Lost packets are not resent. A viewer skips incomplete frames and asks the sender for a keyframe, then starts again from it.
 

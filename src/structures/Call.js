@@ -14,6 +14,8 @@ const { DiscordjsTypeError, ErrorCodes } = require('../errors');
  * @property {boolean} selfDeaf Whether the user deafened themselves
  * @property {boolean} selfVideo Whether the user's camera is on
  * @property {boolean} streaming Whether the user is screen sharing
+ * @property {?string} streamKey The key of the user's Go Live stream while they are streaming, for
+ * {@link StreamManager#watch}
  * @property {boolean} serverMute Whether the user is muted by the server
  * @property {boolean} serverDeaf Whether the user is deafened by the server
  */
@@ -33,6 +35,7 @@ function callVoiceState(data) {
     selfDeaf: Boolean(data.self_deaf),
     selfVideo: Boolean(data.self_video),
     streaming: Boolean(data.self_stream),
+    streamKey: data.self_stream && data.channel_id ? `call:${data.channel_id}:${data.user_id}` : null,
     serverMute: Boolean(data.mute),
     serverDeaf: Boolean(data.deaf),
   };
