@@ -144,7 +144,7 @@ client.on(Events.UserSettingsUpdate, (oldSettings, newSettings) => {
 
 ### DM and group DM calls
 
-`client.calls` tracks the calls in your DMs and group DMs: who is in them and who is being rung. `ring()`, `stopRinging()` and `setRegion()` only work while a call is active. To join a call's voice, see below. Joining starts the call without ringing anyone; use `ring()` for that.
+`client.calls` tracks the calls in your DMs and group DMs: who is in them and who is being rung. `ring()`, `stopRinging()` and `setRegion()` only work while a call is active. To join a call's voice, see below. In our tests, joining a DM's voice started its call without ringing anyone; use `ring()` for that.
 
 ```js
 client.on(Events.CallCreate, call => console.log(`call in ${call.channelId}, ringing ${call.ringing.length}`));

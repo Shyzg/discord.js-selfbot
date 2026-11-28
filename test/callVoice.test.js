@@ -6,7 +6,7 @@ const EventEmitter = require('node:events');
 const { test } = require('node:test');
 const { setImmediate: tick } = require('node:timers/promises');
 const { ChannelType } = require('discord-api-types/v10');
-const { Client, StreamBroadcast, StreamViewer } = require('../src');
+const { Client, Events, StreamBroadcast, StreamViewer } = require('../src');
 const handlers = require('../src/client/websocket/handlers');
 const Status = require('../src/util/Status');
 
@@ -171,4 +171,47 @@ test('Go Live in a DM call: call keys, op 18 with no guild, and watching a call 
     { op: 19, d: { stream_key: 'call:100:2' } },
     { op: 19, d: { stream_key: 'call:100:1' } },
   ]);
+});
+
+test('group DM calls take the same path, and a shard disconnect drops call adapters', async () => {
+  const { client, ops, dispatch } = callClient();
+  client.channels._add({ id: '300', type: ChannelType.GroupDM, recipients: [{ id: '2', username: 'friend' }] });
+  const group = client.channels.cache.get('300');
+  let destroyed = 0;
+  let adapter = null;
+  // @discordjs/voice destroys its connection, which then destroys the adapter.
+  adapter = group.voiceAdapterCreator({
+    onVoiceServerUpdate() {},
+    onVoiceStateUpdate() {},
+    destroy: () => {
+      destroyed++;
+      adapter.destroy();
+    },
+  });
+  adapter.sendPayload({ op: 4, d: { guild_id: '300', channel_id: '300', self_deaf: true, self_mute: true } });
+  assert.deepEqual(ops.pop(), { op: 4, d: { guild_id: null, channel_id: '300', self_deaf: true, self_mute: true } });
+
+  withFakeMedia(client);
+  dispatch('CALL_CREATE', {
+    channel_id: '300',
+    message_id: '501',
+    ringing: [],
+    voice_states: [voiceState('1', { channel_id: '300' })],
+  });
+  const live = client.streams.goLive(group);
+  await tick();
+  assert.deepEqual(ops.pop(), {
+    op: 18,
+    d: { type: 'call', guild_id: null, channel_id: '300', preferred_region: null },
+  });
+  dispatch('STREAM_DELETE', { stream_key: 'call:300:1', reason: 'unauthorized' });
+  await assert.rejects(live, { code: 'StreamRefused' });
+
+  client.emit(Events.ShardDisconnect, { code: 1000 }, 0);
+  assert.equal(destroyed, 1);
+  assert.equal(client.voice.adapters.has('300'), false);
+
+  client.voice.callChannelId = '300';
+  client._clearAccountState();
+  assert.equal(client.voice.callChannelId, null, 'an account switch forgets the call the old account was in');
 });
