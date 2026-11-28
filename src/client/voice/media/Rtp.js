@@ -174,4 +174,23 @@ function senderReport({ ssrc, rtpTimestamp, packetCount, octetCount, now = Date.
   return report;
 }
 
-module.exports = { RtpCrypto, parseRtpHeader, rtpHeader, senderReport };
+/**
+ * Builds an RTCP Picture Loss Indication (RFC 4585 section 6.3.1), which asks a sender for a keyframe. Discord's
+ * senders make keyframes on request rather than at a fixed interval.
+ * @param {number} senderSsrc The SSRC of the client sending the request
+ * @param {number} mediaSsrc The SSRC of the video that needs a keyframe
+ * @returns {Buffer}
+ * @private
+ */
+function pictureLossIndication(senderSsrc, mediaSsrc) {
+  const packet = Buffer.alloc(12);
+  // Feedback message type 1 (PLI) of the payload-specific feedback packet type (206).
+  packet[0] = (RTP_VERSION << 6) | 1;
+  packet[1] = 206;
+  packet.writeUInt16BE(2, 2);
+  packet.writeUInt32BE(senderSsrc >>> 0, 4);
+  packet.writeUInt32BE(mediaSsrc >>> 0, 8);
+  return packet;
+}
+
+module.exports = { RtpCrypto, parseRtpHeader, pictureLossIndication, rtpHeader, senderReport };

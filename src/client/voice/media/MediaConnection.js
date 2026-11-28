@@ -8,7 +8,7 @@ const { isIPv4 } = require('node:net');
 const { clearInterval, clearTimeout, setInterval, setTimeout } = require('node:timers');
 const { DaveSession, loadDavey } = require('./Dave');
 const { H264Depacketizer, NalType, nalType, packetize, splitAnnexB, splitByLayout, toAnnexB } = require('./H264');
-const { RtpCrypto, rtpHeader, senderReport } = require('./Rtp');
+const { RtpCrypto, pictureLossIndication, rtpHeader, senderReport } = require('./Rtp');
 
 const VoiceOpcodes = {
   Identify: 0,
@@ -42,6 +42,7 @@ const H264_RTX_PAYLOAD_TYPE = 102;
 const VIDEO_CLOCK_RATE = 90_000;
 const KEEP_ALIVE_INTERVAL = 5_000;
 const SENDER_REPORT_INTERVAL = 5_000;
+const KEYFRAME_REQUEST_INTERVAL = 1_000;
 const DISCOVERY_TIMEOUT = 10_000;
 const SpeakingFlags = { None: 0, Soundshare: 1 << 1 };
 // What the official client offers on a stream connection: one screen layer at full quality.
@@ -103,6 +104,7 @@ class MediaConnection extends EventEmitter {
     this.depacketizers = new Map();
     // SSRCs whose next frame must be a keyframe: at the start, and after a lost or undecryptable frame.
     this.awaitingKeyframe = new Set();
+    this.keyframeRequests = new Map();
     this.sequence = crypto.randomInt(0, 2 ** 16);
     this.packetCount = 0;
     this.octetCount = 0;
@@ -118,6 +120,7 @@ class MediaConnection extends EventEmitter {
       framesUndecryptable: 0,
       framesSkipped: 0,
       framesHeld: 0,
+      keyframeRequests: 0,
     };
   }
 
@@ -198,6 +201,7 @@ class MediaConnection extends EventEmitter {
           this.videoUsers.delete(ssrc);
           this.depacketizers.delete(ssrc);
           this.awaitingKeyframe.delete(ssrc);
+          this.keyframeRequests.delete(ssrc);
         }
         break;
       case VoiceOpcodes.Video:
@@ -380,6 +384,8 @@ class MediaConnection extends EventEmitter {
       depacketizer = new H264Depacketizer();
       this.depacketizers.set(ssrc, depacketizer);
       this.awaitingKeyframe.add(ssrc);
+      // A viewer that joins a running stream only gets a keyframe by asking for one.
+      this.requestKeyframe(ssrc);
     }
     const lostBefore = depacketizer.framesLost;
     const assembled = depacketizer.push(packet.header, packet.payload);
@@ -401,11 +407,24 @@ class MediaConnection extends EventEmitter {
     if (this.awaitingKeyframe.has(ssrc)) {
       if (!keyframe) {
         this.stats.framesSkipped++;
+        this.requestKeyframe(ssrc);
         return;
       }
       this.awaitingKeyframe.delete(ssrc);
     }
     this.emit('frame', { userId, frame, keyframe, timestamp: packet.header.timestamp });
+  }
+
+  /**
+   * Asks the sender of a video SSRC for a keyframe, at most once a second.
+   * @param {number} ssrc The video SSRC
+   */
+  requestKeyframe(ssrc) {
+    const now = Date.now();
+    if (!this.crypto || now - (this.keyframeRequests.get(ssrc) ?? 0) < KEYFRAME_REQUEST_INTERVAL) return;
+    this.keyframeRequests.set(ssrc, now);
+    this.sendUdp(this.crypto.encryptRtcp(pictureLossIndication(this.audioSsrc, ssrc)));
+    this.stats.keyframeRequests++;
   }
 
   /**

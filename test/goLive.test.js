@@ -338,6 +338,11 @@ test('a viewer announces nothing, asks for the owner’s video, and gets decrypt
   );
   assert.ok(frames[0].frame.equals(H264.toAnnexB(units)));
   assert.deepEqual([connection.stats.framesLost, connection.stats.framesSkipped], [1, 1]);
+  // A keyframe was requested when the video started (and not again within a second): an RTCP PLI from our SSRC.
+  assert.equal(connection.stats.keyframeRequests, 1);
+  const [request] = connection.udpSent;
+  assert.deepEqual([request[0], request[1], request.readUInt16BE(2), request.readUInt32BE(4)], [0x81, 206, 2, 11]);
+  assert.equal(request.length, 12 + 16 + 4, 'the media SSRC is encrypted, with the tag and nonce after it');
 
   connection.onPacket({ op: VoiceOpcodes.ClientDisconnect, d: { user_id: '2' } });
   assert.equal(connection.videoUsers.size, 0);

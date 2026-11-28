@@ -215,7 +215,7 @@ Limits:
 
 - Only guild streams are supported, not DM call streams.
 - Video is H264, one layer, at a constant frame rate, with no stream audio.
-- Lost packets are not resent, so a viewer skips incomplete frames until the next keyframe.
+- Lost packets are not resent. A viewer skips incomplete frames and asks the sender for a keyframe, then starts again from it.
 
 ### Other bots' slash commands, buttons and select menus
 

@@ -3849,6 +3849,7 @@ export interface StreamMediaStats {
   framesUndecryptable?: number;
   framesSkipped?: number;
   framesHeld?: number;
+  keyframeRequests?: number;
 }
 
 export abstract class StreamSession extends EventEmitter {
