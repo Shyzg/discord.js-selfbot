@@ -104,6 +104,18 @@ class PartialGroupDMChannel extends BaseChannel {
   }
 
   /**
+   * The voice adapter of this group DM's calls, for `@discordjs/voice` (user accounts only). Give `joinVoiceChannel`
+   * this channel's id as both `channelId` and `guildId`.
+   * @type {Function}
+   * @readonly
+   * @example
+   * joinVoiceChannel({ channelId: channel.id, guildId: channel.id, adapterCreator: channel.voiceAdapterCreator });
+   */
+  get voiceAdapterCreator() {
+    return this.client.voice.createCallAdapter(this.id);
+  }
+
+  /**
    * The call in progress in this group DM, if any
    * @type {?Call}
    * @readonly

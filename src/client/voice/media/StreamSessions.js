@@ -18,7 +18,7 @@ const StreamOpcodes = { Delete: 19, SetPaused: 22 };
  * @abstract
  */
 class StreamSession extends EventEmitter {
-  constructor(manager, { key, guild, rtcServerId, sessionId, davey, role, video = null }) {
+  constructor(manager, { key, guild, channelId, rtcServerId, sessionId, davey, role, video = null }) {
     super();
 
     /**
@@ -34,10 +34,16 @@ class StreamSession extends EventEmitter {
     this.key = key;
 
     /**
-     * The guild the stream is in
-     * @type {Guild}
+     * The guild the stream is in, or `null` for a stream in a DM or group DM call
+     * @type {?Guild}
      */
     this.guild = guild;
+
+    /**
+     * The id of the voice channel or call the stream is in
+     * @type {Snowflake}
+     */
+    this.channelId = channelId;
 
     /**
      * Whether the session has ended

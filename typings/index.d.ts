@@ -1138,6 +1138,7 @@ export class DMChannel extends BaseChannel {
   public recipientIds: Snowflake[];
   public get recipient(): User | null;
   public get call(): Call | null;
+  public get voiceAdapterCreator(): InternalDiscordGatewayAdapterCreator;
   public type: ChannelType.DM;
   public fetch(force?: boolean): Promise<this>;
   public toString(): UserMention;
@@ -2077,6 +2078,7 @@ export class PartialGroupDMChannel extends BaseChannel {
   public icon: string | null;
   public recipients: PartialRecipient[];
   public get call(): Call | null;
+  public get voiceAdapterCreator(): InternalDiscordGatewayAdapterCreator;
   public ownerId: Snowflake | null;
   public iconURL(options?: ImageURLOptions): string | null;
   public fetchOwner(options?: BaseFetchOptions): Promise<User>;
@@ -3792,6 +3794,7 @@ export interface CallVoiceState {
   selfDeaf: boolean;
   selfVideo: boolean;
   streaming: boolean;
+  streamKey: string | null;
   serverMute: boolean;
   serverDeaf: boolean;
 }
@@ -3856,7 +3859,8 @@ export abstract class StreamSession extends EventEmitter {
   protected constructor();
   public manager: StreamManager;
   public key: string;
-  public guild: Guild;
+  public guild: Guild | null;
+  public channelId: Snowflake;
   public ended: boolean;
   public get stream(): GoLiveStream | null;
   public get stats(): StreamMediaStats;
@@ -3886,12 +3890,15 @@ export class StreamViewer extends StreamSession {
   public once(event: string | symbol, listener: (...args: any[]) => void): this;
 }
 
-export type StreamResolvable = GoLiveStream | VoiceState | string;
+export type StreamResolvable = GoLiveStream | VoiceState | CallVoiceState | string;
 
 export class StreamManager extends BaseManager {
   private constructor(client: Client<true>);
   public cache: Collection<string, GoLiveStream>;
-  public goLive(channel: GuildVoiceChannelResolvable, options?: GoLiveOptions): Promise<StreamBroadcast>;
+  public goLive(
+    channel: GuildVoiceChannelResolvable | DMChannel | PartialGroupDMChannel,
+    options?: GoLiveOptions,
+  ): Promise<StreamBroadcast>;
   public watch(stream: StreamResolvable): Promise<StreamViewer>;
   public fetchPreview(stream: StreamResolvable): Promise<string>;
 }

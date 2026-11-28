@@ -447,6 +447,7 @@ class Client extends BaseClient {
     this.presences.cache.clear();
     this.calls.clear();
     this.streams._clear();
+    this.voice.callChannelId = null;
   }
 
   /**
