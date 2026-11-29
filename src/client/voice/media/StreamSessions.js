@@ -148,13 +148,6 @@ class StreamSession extends EventEmitter {
          * @event StreamBroadcast#keyframeRequest
          */
         if (this.role === 'owner') connection.on('keyframeRequest', () => this.emit('keyframeRequest'));
-        /**
-         * Emitted when the stream server asks for video in another codec, which the input cannot switch to. To
-         * follow, end the broadcast and go live again with that codec.
-         * @event StreamBroadcast#codecChange
-         * @param {string} codec The codec asked for
-         */
-        if (this.role === 'owner') connection.on('codecChange', codec => this.emit('codecChange', codec));
         resolve(this);
       };
       const onClose = code => {

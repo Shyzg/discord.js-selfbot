@@ -3908,11 +3908,9 @@ export class StreamBroadcast extends StreamSession {
   public setPreview(image: BufferResolvable | Base64Resolvable): Promise<this>;
   public end(): this;
   public on(event: 'keyframeRequest', listener: () => void): this;
-  public on(event: 'codecChange', listener: (codec: string) => void): this;
   public on(event: 'end', listener: (reason: string) => void): this;
   public on(event: string | symbol, listener: (...args: any[]) => void): this;
   public once(event: 'keyframeRequest', listener: () => void): this;
-  public once(event: 'codecChange', listener: (codec: string) => void): this;
   public once(event: 'end', listener: (reason: string) => void): this;
   public once(event: string | symbol, listener: (...args: any[]) => void): this;
 }

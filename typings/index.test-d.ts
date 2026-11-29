@@ -1835,7 +1835,6 @@ declare const h264: AsyncIterable<Buffer>;
     expectType<Promise<void>>(
       broadcast.play([{ data: Buffer.alloc(0), time: 0 }] as unknown as AsyncIterable<StreamInputFrame>),
     );
-    broadcast.on('codecChange', codec => expectType<string>(codec));
     expectType<StreamBroadcast>(broadcast.setPaused(true));
     expectType<StreamBroadcast>(broadcast.end());
     broadcast.on('end', reason => expectType<string>(reason));

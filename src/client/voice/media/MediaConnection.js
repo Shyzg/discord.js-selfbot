@@ -236,12 +236,6 @@ class MediaConnection extends EventEmitter {
       case VoiceOpcodes.Video:
         this.onVideo(data);
         break;
-      case VoiceOpcodes.SessionUpdate:
-        // The server may want the owner to switch codecs, which a pre-encoded input cannot.
-        if (this.options.role === 'owner' && data.video_codec && data.video_codec !== this.codec.name) {
-          this.emit('codecChange', data.video_codec);
-        }
-        break;
       case VoiceOpcodes.DavePrepareTransition:
         if (this.dave?.prepareTransition(data)) {
           this.send(VoiceOpcodes.DaveTransitionReady, { transition_id: data.transition_id });

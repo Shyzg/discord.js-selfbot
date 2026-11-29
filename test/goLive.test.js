@@ -644,10 +644,6 @@ test('play paces IVF and timed frames by their own time, and refuses what it can
   });
   await assert.rejects(broadcast.play(Readable.from([{ data: 'a frame', time: 0 }])), { code: 'StreamInputInvalid' });
   assert.equal(broadcast.playing, false);
-  const requests = [];
-  broadcast.on('codecChange', codec => requests.push(codec));
-  media[0].emit('codecChange', 'H264');
-  assert.deepEqual(requests, ['H264']);
   broadcast.end();
   ops.length = 0;
 

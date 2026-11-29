@@ -188,9 +188,13 @@ Running several accounts in one process? Give each account its own `group` in `j
 `client.streams` goes live in a guild voice channel or a DM call, or watches someone else's stream there. Both need:
 
 - a voice connection in that channel first (see above);
-- the DAVE library `@snazzah/davey` installed next to this package (`npm install @snazzah/davey`), even if `@discordjs/voice` already brought it in.
+- the DAVE library `@snazzah/davey` 0.1.12 or later installed next to this package (`npm install @snazzah/davey`), even if `@discordjs/voice` already brought it in.
 
-The broadcast takes an H264 Annex-B byte stream and sends it at the `fps` you give, for example from ffmpeg:
+A broadcast sends one video codec: `H264` (the default), `H265`, `VP8`, `VP9` or `AV1`. It plays:
+
+- for H264 and H265, an Annex-B byte stream, sent at the `fps` you give;
+- for VP8, VP9 and AV1, an IVF stream, paced by the time of each frame, so the frame rate may vary;
+- for any codec, `{ data, time }` frames (`time` in milliseconds), each sent at its own time.
 
 ```js
 import { spawn } from 'node:child_process';
@@ -202,21 +206,34 @@ await broadcast.play(ffmpeg.stdout);
 broadcast.end();
 ```
 
-A viewer receives each frame end-to-end decrypted, as H264 Annex-B:
+For another codec, pass `codec` to `goLive()` and swap the encoder options, keeping a keyframe about every second:
+
+| `codec` | Encoder options                                                                                   | Format    |
+| ------- | ------------------------------------------------------------------------------------------------- | --------- |
+| `H265`  | `-c:v libx265 -preset ultrafast -tune zerolatency -g 30`                                          | `-f hevc` |
+| `VP8`   | `-c:v libvpx -deadline realtime -cpu-used 8 -lag-in-frames 0 -auto-alt-ref 0 -g 30`               | `-f ivf`  |
+| `VP9`   | `-c:v libvpx-vp9 -deadline realtime -cpu-used 8 -lag-in-frames 0 -auto-alt-ref 0 -row-mt 1 -g 30` | `-f ivf`  |
+| `AV1`   | `-c:v libsvtav1 -preset 12 -svtav1-params rtc=1:rc=2 -g 30`                                       | `-f ivf`  |
+
+Discord picks a codec each viewer can decode, but a broadcast sends only its own, so a viewer whose client cannot decode it cannot watch (the official app shows error 2021, "Stream failed to start"). In our tests all five played between two clients of this library, and the desktop app played H264, VP8 and VP9; on the test device the app could not decode H265 or AV1. Use H264 when viewers are on the official app.
+
+A viewer receives each frame end-to-end decrypted, in the codec the stream uses. `createVideoStream()` writes them as Annex-B (H264, H265) or IVF (VP8, VP9, AV1), which ffmpeg recognizes without `-f`:
 
 ```js
 const viewer = await client.streams.watch(member.voice); // a streaming member's voice state, or a stream key
-const ffplay = spawn('ffplay', ['-f', 'h264', '-i', '-']);
-viewer.on('frame', ({ frame }) => ffplay.stdin.write(frame));
+const ffplay = spawn('ffplay', ['-i', '-']);
+viewer.createVideoStream().pipe(ffplay.stdin);
 // later
 viewer.stop();
 ```
+
+A viewer accepts all five codecs, and each `frame` event says which one it carries. Code that writes frames straight to an H264 decoder should use `createVideoStream()`, or keep to H264 with `client.streams.watch(member.voice, { codecs: ['H264'] })`.
 
 `voiceState.streaming` and `voiceState.streamKey` show who is live, and so do the voice states of a call (`dm.call.voiceStates`), which `watch()` also takes. `client.streams.fetchPreview(voiceState)` returns a stream's preview image, and `client.streams.cache` holds the streams this session created or watches.
 
 Limits:
 
-- Video is H264, one layer, at a constant frame rate, with no stream audio.
+- One video layer, with no stream audio. VP9 with several spatial layers is not reassembled.
 - Lost packets are asked for (NACK) and resent (RTX) in both directions. A frame still incomplete after 200 ms is skipped, and the viewer asks for a keyframe and starts again from it. A broadcast cannot make its input produce a keyframe on request (it emits `keyframeRequest`), so keep the keyframe interval short.
 
 ### Other bots' slash commands, buttons and select menus
