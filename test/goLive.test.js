@@ -231,12 +231,8 @@ function mediaConnection(role) {
   connection.sendBinary = (op, payload) => sent.push([op, payload.toString()]);
   connection.udpSent = [];
   connection.sendUdp = packet => connection.udpSent.push(packet);
-  Object.assign(connection, {
-    audioSsrc: 11,
-    videoSsrc: 12,
-    rtxSsrc: 13,
-    layer: { type: 'video', rid: '100', ssrc: 12, rtx_ssrc: 13 },
-  });
+  connection.audioSsrc = 11;
+  connection.assignLayers([{ type: 'video', rid: '100', ssrc: 12, rtx_ssrc: 13 }]);
   return { connection, sent };
 }
 
@@ -474,8 +470,8 @@ function streamingClient({ ownerStreaming = false } = {}) {
         const videoCodec = connection.videoCodec ?? options.video?.codec ?? 'H264';
         setImmediate(() => connection.emit('ready', { videoCodec, audioCodec: 'opus', daveProtocolVersion: 1 }));
       },
-      sendFrame(frame, timestamp) {
-        connection.frames.push({ types: frame.units?.map(H264.nalType), frame, timestamp });
+      sendFrame(frame, timestamp, layer = 0) {
+        connection.frames.push({ types: frame.units?.map(H264.nalType), frame, timestamp, layer });
         return true;
       },
       audio: [],
@@ -549,8 +545,9 @@ test('goLive checks the voice connection and permission, then opens the stream a
       userId: '1',
       daveGroupId: '899',
       role: 'owner',
-      video: { width: 640, height: 360, fps: 15, maxBitrate: 2_500_000, codec: 'H264' },
+      video: { width: 640, height: 360, fps: 15, maxBitrate: 2_500_000, codec: 'H264', layers: [] },
       codecs: null,
+      quality: 100,
       davey: undefined,
     },
   );
@@ -683,6 +680,7 @@ test('a viewer’s video stream is Annex-B for H264 and H265, IVF for the others
   const { client, media, dispatch } = streamingClient({ ownerStreaming: true });
   await assert.rejects(client.streams.watch('guild:10:11:2', { codecs: ['H264', 'MPEG2'] }), { code: 'InvalidType' });
   await assert.rejects(client.streams.watch('guild:10:11:2', { codecs: [] }), { code: 'InvalidType' });
+  await assert.rejects(client.streams.watch('guild:10:11:2', { quality: 0 }), { code: 'InvalidType' });
   const watching = client.streams.watch('guild:10:11:2', { codecs: ['VP9', 'VP9', 'H264'] });
   await tick();
   dispatch('STREAM_CREATE', created('guild:10:11:2'));
@@ -771,6 +769,45 @@ test('play sends stream audio on the video’s clock, with silence when it pause
   await broadcast.play(keyframe());
   assert.equal(audio.length, 0);
   broadcast.end();
+  client.destroy();
+});
+
+test('a broadcast sends each lower layer from its own input, on the main layer’s timestamps', async () => {
+  const { client, ops, media, dispatch, broadcast } = await liveBroadcast({
+    width: 1280,
+    height: 720,
+    fps: 1000,
+    maxBitrate: 2_000_000,
+    layers: [{ width: 640, height: 360 }],
+  });
+  // The quality defaults to 50, the bitrate to the main layer's in proportion to the pixels.
+  assert.deepEqual(media[0].options.video.layers, [{ width: 640, height: 360, quality: 50, maxBitrate: 500_000 }]);
+  await assert.rejects(broadcast.play(Readable.from([])), { code: 'StreamLayerInputsMismatch' });
+  const video = size => Readable.from([Buffer.concat([annexB([SPS, PPS, idrSlice(size)]), annexB([pSlice(1)])])]);
+  await broadcast.play(video(80), { layers: [video(20)] });
+  const timestamps = layer => media[0].frames.filter(frame => frame.layer === layer).map(frame => frame.timestamp);
+  assert.equal(timestamps(0).length, 2);
+  assert.deepEqual(timestamps(1), timestamps(0));
+  const requests = [];
+  broadcast.on('keyframeRequest', quality => requests.push(quality));
+  media[0].emit('keyframeRequest', 50);
+  assert.deepEqual(requests, [50]);
+  broadcast.end();
+  ops.length = 0;
+
+  // Each lower layer needs its own quality, below 100.
+  for (const layers of [
+    [{ width: 640, height: 360, quality: 100 }],
+    [
+      { width: 640, height: 360 },
+      { width: 320, height: 180 },
+    ],
+    [{ width: 0, height: 360 }],
+  ]) {
+    await assert.rejects(client.streams.goLive('11', { layers }), { code: 'InvalidType' });
+  }
+  assert.equal(ops.length, 0, 'nothing was asked of the gateway');
+  dispatch('STREAM_DELETE', { stream_key: 'guild:10:11:1', reason: 'user_requested' });
   client.destroy();
 });
 

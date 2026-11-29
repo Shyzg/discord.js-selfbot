@@ -57,6 +57,7 @@
  * @property {'StreamAlreadyPlaying'} StreamAlreadyPlaying
  * @property {'StreamEnded'} StreamEnded
  * @property {'StreamInputInvalid'} StreamInputInvalid
+ * @property {'StreamLayerInputsMismatch'} StreamLayerInputsMismatch
 
  * @property {'BanResolveId'} BanResolveId
  * @property {'FetchBanResolveId'} FetchBanResolveId
@@ -171,6 +172,7 @@ const keys = [
   'StreamAlreadyPlaying',
   'StreamEnded',
   'StreamInputInvalid',
+  'StreamLayerInputsMismatch',
 
   'BanResolveId',
   'FetchBanResolveId',

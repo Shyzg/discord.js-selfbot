@@ -3209,6 +3209,7 @@ export enum DiscordjsErrorCodes {
   StreamAlreadyPlaying = 'StreamAlreadyPlaying',
   StreamEnded = 'StreamEnded',
   StreamInputInvalid = 'StreamInputInvalid',
+  StreamLayerInputsMismatch = 'StreamLayerInputsMismatch',
 
   BanResolveId = 'BanResolveId',
   FetchBanResolveId = 'FetchBanResolveId',
@@ -3830,17 +3831,26 @@ export class GoLiveStream extends Base {
 
 export type StreamVideoCodec = 'H264' | 'H265' | 'VP8' | 'VP9' | 'AV1';
 
+export interface StreamLayerOptions {
+  width: number;
+  height: number;
+  quality?: number;
+  maxBitrate?: number;
+}
+
 export interface GoLiveOptions {
   width?: number;
   height?: number;
   fps?: number;
   maxBitrate?: number;
   codec?: StreamVideoCodec;
+  layers?: readonly StreamLayerOptions[];
   preferredRegion?: string | null;
 }
 
 export interface WatchOptions {
   codecs?: readonly StreamVideoCodec[];
+  quality?: number;
 }
 
 export interface StreamFrame {
@@ -3864,6 +3874,7 @@ export interface StreamAudioPacket {
 
 export interface StreamPlayOptions {
   audio?: NodeJS.ReadableStream | AsyncIterable<Buffer | Uint8Array> | null;
+  layers?: readonly (NodeJS.ReadableStream | AsyncIterable<Buffer | Uint8Array | StreamInputFrame>)[];
 }
 
 export interface StreamMediaStats {
@@ -3876,6 +3887,7 @@ export interface StreamMediaStats {
   framesUndecryptable?: number;
   framesSkipped?: number;
   framesHeld?: number;
+  framesUnwanted?: number;
   framesInvalid?: number;
   packetsIgnored?: number;
   audioPacketsSent?: number;
@@ -3925,10 +3937,10 @@ export class StreamBroadcast extends StreamSession {
   public setPaused(paused?: boolean): this;
   public setPreview(image: BufferResolvable | Base64Resolvable): Promise<this>;
   public end(): this;
-  public on(event: 'keyframeRequest', listener: () => void): this;
+  public on(event: 'keyframeRequest', listener: (quality: number) => void): this;
   public on(event: 'end', listener: (reason: string) => void): this;
   public on(event: string | symbol, listener: (...args: any[]) => void): this;
-  public once(event: 'keyframeRequest', listener: () => void): this;
+  public once(event: 'keyframeRequest', listener: (quality: number) => void): this;
   public once(event: 'end', listener: (reason: string) => void): this;
   public once(event: string | symbol, listener: (...args: any[]) => void): this;
 }
@@ -3936,6 +3948,7 @@ export class StreamBroadcast extends StreamSession {
 export class StreamViewer extends StreamSession {
   public createVideoStream(): Readable;
   public createAudioStream(): Readable;
+  public setQuality(quality: number): this;
   public stop(): this;
   public on(event: 'frame', listener: (frame: StreamFrame) => void): this;
   public on(event: 'audio', listener: (packet: StreamAudioPacket) => void): this;

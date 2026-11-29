@@ -11,7 +11,7 @@ const { AccessUnitReader, readAccessUnit } = require('./H264');
 const { FourCC, IvfReader, ivfFrame, ivfHeader } = require('./Ivf');
 const { AUDIO_CLOCK_RATE, VIDEO_CLOCK_RATE } = require('./MediaConnection');
 const { HeaderType, OPUS_TAGS, OggOpusReader, SILENCE_FRAME, oggPage, opusHead, opusSamples } = require('./Ogg');
-const { DiscordjsError, ErrorCodes } = require('../../../errors');
+const { DiscordjsError, DiscordjsTypeError, ErrorCodes } = require('../../../errors');
 const Events = require('../../../util/Events');
 const { resolveImage } = require('../../../util/DataResolver');
 
@@ -24,7 +24,10 @@ const StreamOpcodes = { Delete: 19, SetPaused: 22 };
  * @abstract
  */
 class StreamSession extends EventEmitter {
-  constructor(manager, { key, guild, channelId, rtcServerId, sessionId, davey, role, video = null, codecs = null }) {
+  constructor(
+    manager,
+    { key, guild, channelId, rtcServerId, sessionId, davey, role, video = null, codecs = null, quality = 100 },
+  ) {
     super();
 
     /**
@@ -63,6 +66,7 @@ class StreamSession extends EventEmitter {
     this.role = role;
     this.video = video;
     this.codecs = codecs;
+    this.quality = quality;
     this.connection = null;
     this.server = null;
   }
@@ -118,6 +122,7 @@ class StreamSession extends EventEmitter {
       role: this.role,
       video: this.video,
       codecs: this.codecs,
+      quality: this.quality,
       davey: this.davey,
     });
     this.connection = connection;
@@ -151,8 +156,9 @@ class StreamSession extends EventEmitter {
          * Emitted when a viewer asks for a keyframe (RTCP PLI or FIR). The library cannot make the input's encoder
          * produce one; keep the keyframe interval short (ffmpeg `-g` equal to the frame rate).
          * @event StreamBroadcast#keyframeRequest
+         * @param {number} quality The layer asked for: 100 for the main one, else the quality of a lower layer
          */
-        if (this.role === 'owner') connection.on('keyframeRequest', () => this.emit('keyframeRequest'));
+        if (this.role === 'owner') connection.on('keyframeRequest', quality => this.emit('keyframeRequest', quality));
         resolve(this);
       };
       const onClose = code => {
@@ -238,7 +244,8 @@ class StreamBroadcast extends StreamSession {
 
     this.timestamp = Math.floor(Math.random() * 2 ** 32);
     this.audioTimestamp = Math.floor(Math.random() * 2 ** 32);
-    this.awaitKeyframe = true;
+    // Per layer: whether it waits for a keyframe (at the start of an input, after a pause, after a held frame).
+    this.awaitKeyframe = [];
   }
 
   /**
@@ -250,26 +257,38 @@ class StreamBroadcast extends StreamSession {
    * - for any codec, {@link StreamInputFrame}s, each sent at its own time
    *
    * Stream audio, if given, is an Ogg Opus stream (`ffmpeg -c:a libopus -page_duration 20000 -f ogg -`), paced by its
-   * own packets on the same clock as the video, so both should start together, as two outputs of one ffmpeg.
-   * @param {ReadableStream|AsyncIterable<Buffer|StreamInputFrame>} input The video
-   * @param {StreamPlayOptions} [options={}] The stream audio
-   * @returns {Promise<void>} Resolves when the inputs end, rejects if either cannot be read (which stops both)
+   * own packets on the same clock as the video, so both should start together, as two outputs of one ffmpeg. So
+   * should the inputs of the lower layers declared to {@link StreamManager#goLive}: one each, in the same codec.
+   * @param {ReadableStream|AsyncIterable<Buffer|StreamInputFrame>} input The video of the main layer
+   * @param {StreamPlayOptions} [options={}] The stream audio, and the video of the lower layers
+   * @returns {Promise<void>} Resolves when the inputs end, rejects if one cannot be read (which stops them all)
    */
-  async play(input, { audio = null } = {}) {
+  async play(input, { audio = null, layers = [] } = {}) {
     if (this.ended) throw new DiscordjsError(ErrorCodes.StreamEnded);
     if (this.playing) throw new DiscordjsError(ErrorCodes.StreamAlreadyPlaying);
+    // A declared layer without an input would be announced but never sent, and its viewers would see nothing.
+    const declared = this.video.layers?.length ?? 0;
+    if (!Array.isArray(layers) || layers.length !== declared) {
+      throw new DiscordjsError(
+        ErrorCodes.StreamLayerInputsMismatch,
+        declared,
+        Array.isArray(layers) ? layers.length : 0,
+      );
+    }
     this.playing = true;
-    // A new input is a new encoder session: start it at a keyframe.
-    this.awaitKeyframe = true;
-    // One clock for video and audio; an input that fails stops the other.
-    const run = { start: Date.now(), stopped: false };
+    const videos = [input, ...layers];
+    // A new input is a new encoder session: every layer starts at a keyframe.
+    this.awaitKeyframe = videos.map(() => true);
+    // One clock for video and audio, the same RTP timestamp for a picture on every layer; an input that fails stops
+    // the others.
+    const run = { start: Date.now(), stopped: false, base: this.timestamp };
     const guard = promise =>
       promise.catch(error => {
         run.stopped = true;
         throw error;
       });
     const results = await Promise.allSettled([
-      guard(this._playVideo(input, run)),
+      ...videos.map((video, layer) => guard(this._playVideo(video, run, layer))),
       ...(audio ? [guard(this._playAudio(audio, run))] : []),
     ]);
     this.playing = false;
@@ -277,10 +296,10 @@ class StreamBroadcast extends StreamSession {
     if (failure) throw failure.reason;
   }
 
-  async _playVideo(input, run) {
+  async _playVideo(input, run, layer) {
     const codec = VideoCodecs[this.video.codec];
     const reader = codec.input === 'annexb' ? new AccessUnitReader(codec.name) : new IvfReader(codec.name);
-    const pacing = { run, base: this.timestamp, origin: null, elapsed: 0, index: 0 };
+    const pacing = { run, layer, base: run.base, origin: null, elapsed: 0, index: 0 };
     for await (const chunk of input) {
       if (this.ended || run.stopped) return;
       await this._sendFrames(this._read(codec, reader, chunk), pacing);
@@ -364,12 +383,13 @@ class StreamBroadcast extends StreamSession {
       // biome-ignore lint/performance/noAwaitInLoops: frames go out one at a time, each at its time
       if (wait > 0) await sleep(wait);
       const timestamp = (pacing.base + Math.round((pacing.elapsed * VIDEO_CLOCK_RATE) / 1000)) >>> 0;
-      // The next input starts one frame after this one.
-      this.timestamp = (timestamp + Math.round(VIDEO_CLOCK_RATE / fps)) >>> 0;
+      // The next input starts one frame after the latest frame of any layer.
+      const next = (timestamp + Math.round(VIDEO_CLOCK_RATE / fps)) >>> 0;
+      if (((next - this.timestamp) | 0) > 0) this.timestamp = next;
       // Viewers need a keyframe to start decoding: skip frames until one comes (at the start and after a pause).
-      if (this.paused || (this.awaitKeyframe && !frame.keyframe)) continue;
-      // A frame that could not go out means viewers need the next keyframe.
-      this.awaitKeyframe = !this.connection?.sendFrame(frame, timestamp);
+      if (this.paused || (this.awaitKeyframe[pacing.layer] && !frame.keyframe)) continue;
+      // A frame that could not go out (held, or its layer unwanted) means viewers need the next keyframe.
+      this.awaitKeyframe[pacing.layer] = !this.connection?.sendFrame(frame, timestamp, pacing.layer);
     }
   }
 
@@ -383,7 +403,7 @@ class StreamBroadcast extends StreamSession {
     if (this.ended) throw new DiscordjsError(ErrorCodes.StreamEnded);
     this.manager._send(this.guild, { op: StreamOpcodes.SetPaused, d: { stream_key: this.key, paused } });
     this.paused = paused;
-    if (!paused) this.awaitKeyframe = true;
+    if (!paused) this.awaitKeyframe.fill(true);
     return this;
   }
 
@@ -516,6 +536,21 @@ class StreamViewer extends StreamSession {
   }
 
   /**
+   * Picks which layer of the stream to take, when its owner sends several: the best at or below this quality, else
+   * the lowest. The video switches at the new layer's next keyframe.
+   * @param {number} quality The quality, from 1 to 100
+   * @returns {this}
+   */
+  setQuality(quality) {
+    if (!Number.isInteger(quality) || quality < 1 || quality > 100) {
+      throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'quality', 'whole number from 1 to 100');
+    }
+    this.quality = quality;
+    this.connection?.setQuality(quality);
+    return this;
+  }
+
+  /**
    * Stops watching the stream.
    * @returns {this}
    */
@@ -559,6 +594,8 @@ class StreamViewer extends StreamSession {
  * What else to play with the video.
  * @typedef {Object} StreamPlayOptions
  * @property {?(ReadableStream|AsyncIterable<Buffer>)} [audio=null] Stream audio, as Ogg Opus
+ * @property {Array<ReadableStream|AsyncIterable<Buffer|StreamInputFrame>>} [layers=[]] The video of each lower layer
+ * declared to {@link StreamManager#goLive}, in the same order and format as the main input
  */
 
 /**
