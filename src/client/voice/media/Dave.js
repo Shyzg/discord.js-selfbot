@@ -2,6 +2,7 @@
 
 const EventEmitter = require('node:events');
 const { Buffer } = require('node:buffer');
+const { SILENCE_FRAME } = require('./Ogg');
 
 // Adapted from @discordjs/voice's DAVESession (Apache-2.0) to encrypt and decrypt any media type, video included.
 const TRANSITION_EXPIRY = 10;
@@ -168,8 +169,13 @@ class DaveSession extends EventEmitter {
    * @returns {Buffer}
    */
   encrypt(mediaType, codec, frame) {
-    if (this.protocolVersion === 0 || !this.session?.ready) return frame;
+    if (this.protocolVersion === 0 || !this.session?.ready || this.isSilence(mediaType, frame)) return frame;
     return this.session.encrypt(mediaType, codec, frame);
+  }
+
+  // Opus silence goes in the clear both ways, as with @discordjs/voice.
+  isSilence(mediaType, frame) {
+    return mediaType === this.davey.MediaType.AUDIO && frame.equals(SILENCE_FRAME);
   }
 
   /**
@@ -180,6 +186,7 @@ class DaveSession extends EventEmitter {
    * @returns {?Buffer} The frame, or `null` if it could not be decrypted
    */
   decrypt(mediaType, frame, userId) {
+    if (this.isSilence(mediaType, frame)) return frame;
     const canDecrypt = this.session?.ready && (this.protocolVersion !== 0 || this.session.canPassthrough(userId));
     // An end-to-end encrypted frame (it ends with the DAVE marker) is useless until the group is ready.
     if (!canDecrypt) return isEncrypted(frame) ? null : frame;

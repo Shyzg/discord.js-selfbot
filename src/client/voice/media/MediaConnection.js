@@ -7,7 +7,7 @@ const EventEmitter = require('node:events');
 const { isIPv4 } = require('node:net');
 const { clearInterval, clearTimeout, setInterval, setTimeout } = require('node:timers');
 const { DaveSession, loadDavey } = require('./Dave');
-const { DEFAULT_VIEWER_CODECS, VideoCodecs, codecList } = require('./Codecs');
+const { DEFAULT_VIEWER_CODECS, OPUS_PAYLOAD_TYPE, VideoCodecs, codecList } = require('./Codecs');
 const { JitterBuffer } = require('./JitterBuffer');
 const {
   RtpCrypto,
@@ -49,6 +49,9 @@ const VoiceOpcodes = {
 
 const ENCRYPTION_MODE = 'aead_aes256_gcm_rtpsize';
 const VIDEO_CLOCK_RATE = 90_000;
+const AUDIO_CLOCK_RATE = 48_000;
+// How long a viewer waits for a missing audio packet before going on without it (audio is never asked for again).
+const AUDIO_MAX_DELAY = 100;
 const KEEP_ALIVE_INTERVAL = 5_000;
 const SENDER_REPORT_INTERVAL = 5_000;
 const KEYFRAME_REQUEST_INTERVAL = 1_000;
@@ -64,8 +67,8 @@ const SpeakingFlags = { None: 0, Soundshare: 1 << 1 };
 const STREAM_LAYERS = [{ type: 'screen', rid: '100', quality: 100 }];
 /**
  * A media connection to one RTC server: its voice gateway WebSocket, the UDP transport and the end-to-end encrypted
- * (DAVE) group. The owner of a stream sends video frames over it in one codec, and a viewer receives them in any
- * codec it accepts.
+ * (DAVE) group. The owner of a stream sends video frames over it in one codec, and Opus stream audio; a viewer
+ * receives them, the video in any codec it accepts.
  * @private
  */
 class MediaConnection extends EventEmitter {
@@ -106,6 +109,9 @@ class MediaConnection extends EventEmitter {
     this.connectedClients = new Set();
     this.videoUsers = new Map();
     this.jitterBuffers = new Map();
+    // Stream audio (viewer): audio SSRC -> user id, from op 12 and op 5, and a jitter buffer per SSRC.
+    this.audioUsers = new Map();
+    this.audioBuffers = new Map();
     // RTX SSRC -> primary video SSRC, from the server's Video payloads.
     this.rtxPrimaries = new Map();
     // Recently sent video packets (owner), by sequence number, for retransmission.
@@ -129,6 +135,10 @@ class MediaConnection extends EventEmitter {
     this.packetCount = 0;
     this.octetCount = 0;
     this.lastFrame = null;
+    this.audioSequence = crypto.randomInt(0, 2 ** 16);
+    this.audioPacketCount = 0;
+    this.audioOctetCount = 0;
+    this.lastAudio = null;
     this.closed = false;
     this.stats = {
       framesSent: 0,
@@ -142,6 +152,11 @@ class MediaConnection extends EventEmitter {
       framesHeld: 0,
       framesInvalid: 0,
       packetsIgnored: 0,
+      audioPacketsSent: 0,
+      audioPacketsHeld: 0,
+      audioPacketsReceived: 0,
+      audioPacketsLost: 0,
+      audioPacketsUndecryptable: 0,
       keyframeRequests: 0,
       nacksSent: 0,
       packetsRequested: 0,
@@ -232,6 +247,11 @@ class MediaConnection extends EventEmitter {
       case VoiceOpcodes.ClientDisconnect:
         this.connectedClients.delete(data.user_id);
         for (const [ssrc, id] of this.videoUsers) if (id === data.user_id) this.forgetVideo(ssrc);
+        for (const [ssrc, id] of this.audioUsers) if (id === data.user_id) this.forgetAudio(ssrc);
+        break;
+      case VoiceOpcodes.Speaking:
+        // Another user's audio SSRC: the stream's owner announces it as sound share.
+        if (data.ssrc && data.user_id && data.user_id !== this.options.userId) this.addAudio(data.ssrc, data.user_id);
         break;
       case VoiceOpcodes.Video:
         this.onVideo(data);
@@ -371,6 +391,7 @@ class MediaConnection extends EventEmitter {
       this.sendWants();
       this.receivePoll = setInterval(() => {
         for (const ssrc of this.jitterBuffers.keys()) this.drain(ssrc);
+        for (const ssrc of this.audioBuffers.keys()) this.drainAudio(ssrc);
       }, RECEIVE_POLL_INTERVAL).unref();
     }
     this.ready = true;
@@ -392,6 +413,7 @@ class MediaConnection extends EventEmitter {
       this.videoUsers.set(ssrc, data.user_id);
       this.rtxPrimaries.set(rtx, ssrc);
     }
+    if (data.audio_ssrc) this.addAudio(data.audio_ssrc, data.user_id);
     this.emit('video', { userId: data.user_id, ssrcs });
     if (this.options.role === 'viewer' && this.ready) this.sendWants();
   }
@@ -402,6 +424,16 @@ class MediaConnection extends EventEmitter {
     this.awaitingKeyframe.delete(ssrc);
     this.keyframeRequests.delete(ssrc);
     for (const [rtx, primary] of this.rtxPrimaries) if (primary === ssrc) this.rtxPrimaries.delete(rtx);
+  }
+
+  addAudio(ssrc, userId) {
+    for (const [known, id] of this.audioUsers) if (id === userId && known !== ssrc) this.forgetAudio(known);
+    this.audioUsers.set(ssrc, userId);
+  }
+
+  forgetAudio(ssrc) {
+    this.audioUsers.delete(ssrc);
+    this.audioBuffers.delete(ssrc);
   }
 
   sendWants() {
@@ -492,11 +524,16 @@ class MediaConnection extends EventEmitter {
   }
 
   /**
-   * Handles a video packet (viewer): unwraps RTX, then feeds the SSRC's jitter buffer.
+   * Handles a media packet (viewer): stream audio goes to its own jitter buffer; video is unwrapped from RTX, then
+   * feeds the SSRC's jitter buffer.
    * @param {Buffer} message The encrypted RTP
    */
   onMedia(message) {
     const ssrc = message.readUInt32BE(8);
+    if (this.audioUsers.has(ssrc)) {
+      this.onAudio(ssrc, message);
+      return;
+    }
     const repairs = this.rtxPrimaries.get(ssrc);
     const primary = repairs ?? ssrc;
     if (!this.videoUsers.has(primary)) return;
@@ -587,6 +624,45 @@ class MediaConnection extends EventEmitter {
   }
 
   /**
+   * Handles a stream audio packet (viewer). Each Opus packet is a frame of its own; a lost one is skipped after a
+   * short wait and never asked for again.
+   * @param {number} ssrc The audio SSRC
+   * @param {Buffer} message The encrypted RTP
+   */
+  onAudio(ssrc, message) {
+    const packet = this.crypto.decryptRtp(message);
+    if (!packet) return;
+    if (packet.header.payloadType !== OPUS_PAYLOAD_TYPE) {
+      this.stats.packetsIgnored++;
+      return;
+    }
+    this.stats.audioPacketsReceived++;
+    let buffer = this.audioBuffers.get(ssrc);
+    if (!buffer) {
+      buffer = new JitterBuffer({ isFrameStart: () => true, maxDelay: AUDIO_MAX_DELAY });
+      this.audioBuffers.set(ssrc, buffer);
+    }
+    buffer.push({ ...packet.header, marker: true }, packet.payload, this.now());
+    this.drainAudio(ssrc);
+  }
+
+  drainAudio(ssrc) {
+    const buffer = this.audioBuffers.get(ssrc);
+    const userId = this.audioUsers.get(ssrc);
+    if (!buffer || !userId) return;
+    const { frames, lost } = buffer.poll(this.now());
+    this.stats.audioPacketsLost += lost;
+    for (const { timestamp, payloads } of frames) {
+      const packet = this.dave ? this.dave.decrypt(this.davey.MediaType.AUDIO, payloads[0], userId) : payloads[0];
+      if (!packet) {
+        this.stats.audioPacketsUndecryptable++;
+        continue;
+      }
+      this.emit('audio', { userId, packet, timestamp });
+    }
+  }
+
+  /**
    * Asks for lost packets of a video SSRC with a Generic NACK.
    * @param {number} ssrc The primary video SSRC
    * @param {number[]} sequences The lost sequence numbers
@@ -663,18 +739,51 @@ class MediaConnection extends EventEmitter {
     return true;
   }
 
-  sendSenderReport() {
-    if (!this.lastFrame || !this.crypto) return;
-    const now = Date.now();
-    const elapsed = Math.round(((now - this.lastFrame.time) * VIDEO_CLOCK_RATE) / 1000);
-    const report = senderReport({
-      ssrc: this.videoSsrc,
-      rtpTimestamp: this.lastFrame.timestamp + elapsed,
-      packetCount: this.packetCount,
-      octetCount: this.octetCount,
-      now,
+  /**
+   * Sends one Opus packet of stream audio (owner only).
+   * @param {Buffer} packet The packet
+   * @param {number} timestamp The RTP timestamp, on the 48 kHz Opus clock
+   * @param {boolean} [marker=false] Whether it starts a talkspurt: the first packet, or the first after a gap
+   * @returns {boolean} Whether the packet was sent
+   */
+  sendAudio(packet, timestamp, marker = false) {
+    if (!this.ready || this.closed || this.options.role !== 'owner') return false;
+    // As with video: never in the clear on an end-to-end encrypted stream.
+    if (this.dave && this.dave.protocolVersion > 0 && !this.dave.ready) {
+      this.stats.audioPacketsHeld++;
+      return false;
+    }
+    const payload = this.dave ? this.dave.encrypt(this.davey.MediaType.AUDIO, this.davey.Codec.OPUS, packet) : packet;
+    const header = rtpHeader({
+      payloadType: OPUS_PAYLOAD_TYPE,
+      sequence: this.audioSequence,
+      timestamp,
+      ssrc: this.audioSsrc,
+      marker,
     });
-    this.sendUdp(this.crypto.encryptRtcp(report));
+    this.audioSequence = (this.audioSequence + 1) & 0xffff;
+    this.sendUdp(this.crypto.encryptRtp(header, payload));
+    this.audioPacketCount++;
+    this.audioOctetCount += payload.length;
+    this.stats.audioPacketsSent++;
+    this.lastAudio = { timestamp, time: Date.now() };
+    return true;
+  }
+
+  // RTCP sender reports for the video and the audio SSRC, which let viewers line the two up.
+  sendSenderReport() {
+    if (!this.crypto) return;
+    const now = Date.now();
+    const sources = [
+      [this.videoSsrc, this.lastFrame, VIDEO_CLOCK_RATE, this.packetCount, this.octetCount],
+      [this.audioSsrc, this.lastAudio, AUDIO_CLOCK_RATE, this.audioPacketCount, this.audioOctetCount],
+    ];
+    for (const [ssrc, last, clockRate, packetCount, octetCount] of sources) {
+      if (!last) continue;
+      const elapsed = Math.round(((now - last.time) * clockRate) / 1000);
+      const report = senderReport({ ssrc, rtpTimestamp: last.timestamp + elapsed, packetCount, octetCount, now });
+      this.sendUdp(this.crypto.encryptRtcp(report));
+    }
   }
 
   sendKeepAlive() {
@@ -725,4 +834,4 @@ class MediaConnection extends EventEmitter {
   }
 }
 
-module.exports = { MediaConnection, VIDEO_CLOCK_RATE, VoiceOpcodes };
+module.exports = { AUDIO_CLOCK_RATE, MediaConnection, VIDEO_CLOCK_RATE, VoiceOpcodes };

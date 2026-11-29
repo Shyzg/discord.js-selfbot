@@ -3856,6 +3856,16 @@ export interface StreamInputFrame {
   time: number;
 }
 
+export interface StreamAudioPacket {
+  userId: Snowflake;
+  packet: Buffer;
+  timestamp: number;
+}
+
+export interface StreamPlayOptions {
+  audio?: NodeJS.ReadableStream | AsyncIterable<Buffer | Uint8Array> | null;
+}
+
 export interface StreamMediaStats {
   framesSent?: number;
   framesEncrypted?: number;
@@ -3868,6 +3878,11 @@ export interface StreamMediaStats {
   framesHeld?: number;
   framesInvalid?: number;
   packetsIgnored?: number;
+  audioPacketsSent?: number;
+  audioPacketsHeld?: number;
+  audioPacketsReceived?: number;
+  audioPacketsLost?: number;
+  audioPacketsUndecryptable?: number;
   keyframeRequests?: number;
   nacksSent?: number;
   packetsRequested?: number;
@@ -3903,7 +3918,10 @@ export abstract class StreamSession extends EventEmitter {
 export class StreamBroadcast extends StreamSession {
   public paused: boolean;
   public playing: boolean;
-  public play(input: NodeJS.ReadableStream | AsyncIterable<Buffer | Uint8Array | StreamInputFrame>): Promise<void>;
+  public play(
+    input: NodeJS.ReadableStream | AsyncIterable<Buffer | Uint8Array | StreamInputFrame>,
+    options?: StreamPlayOptions,
+  ): Promise<void>;
   public setPaused(paused?: boolean): this;
   public setPreview(image: BufferResolvable | Base64Resolvable): Promise<this>;
   public end(): this;
@@ -3917,11 +3935,14 @@ export class StreamBroadcast extends StreamSession {
 
 export class StreamViewer extends StreamSession {
   public createVideoStream(): Readable;
+  public createAudioStream(): Readable;
   public stop(): this;
   public on(event: 'frame', listener: (frame: StreamFrame) => void): this;
+  public on(event: 'audio', listener: (packet: StreamAudioPacket) => void): this;
   public on(event: 'end', listener: (reason: string) => void): this;
   public on(event: string | symbol, listener: (...args: any[]) => void): this;
   public once(event: 'frame', listener: (frame: StreamFrame) => void): this;
+  public once(event: 'audio', listener: (packet: StreamAudioPacket) => void): this;
   public once(event: 'end', listener: (reason: string) => void): this;
   public once(event: string | symbol, listener: (...args: any[]) => void): this;
 }
