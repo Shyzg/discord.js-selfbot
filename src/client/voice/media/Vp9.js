@@ -18,6 +18,7 @@ const { MAX_PAYLOAD } = require('./H264');
  * @private
  */
 function packetize(frame, { pictureId, keyframe, width, height }, maxPayload = MAX_PAYLOAD) {
+  if (!frame.length) return [];
   // N_S 0 (one spatial layer), Y (resolutions follow), no picture group.
   const scalability = Buffer.from([0x10, (width >> 8) & 0xff, width & 0xff, (height >> 8) & 0xff, height & 0xff]);
   const payloads = [];
@@ -87,7 +88,13 @@ const isFrameStart = payload => payload.length > 1 && (payload[0] & 0x08) !== 0;
  */
 function depacketize(payloads) {
   if (!payloads.length || !isFrameStart(payloads[0]) || !(payloads.at(-1)[0] & 0x04)) return null;
-  return Buffer.concat(payloads.map(payload => payload.subarray(descriptorLength(payload))));
+  const parts = [];
+  for (const payload of payloads) {
+    const length = descriptorLength(payload);
+    if (length > payload.length) return null;
+    parts.push(payload.subarray(length));
+  }
+  return Buffer.concat(parts);
 }
 
 /**
@@ -115,4 +122,4 @@ function isKeyframeData(frame) {
   return ((byte >> (shift - 1)) & 1) === 0;
 }
 
-module.exports = { depacketize, descriptorLength, isFrameStart, isKeyframe, isKeyframeData, packetize };
+module.exports = { depacketize, isFrameStart, isKeyframe, isKeyframeData, packetize };

@@ -7,15 +7,19 @@ const crypto = require('node:crypto');
 const EventEmitter = require('node:events');
 const { readFileSync } = require('node:fs');
 const path = require('node:path');
-const { Readable } = require('node:stream');
-const { test } = require('node:test');
+const { PassThrough, Readable } = require('node:stream');
+const { mock, test } = require('node:test');
 const { setImmediate: tick, setTimeout: sleep } = require('node:timers/promises');
 const { ChannelType } = require('discord-api-types/v10');
 const { Client, Events, GoLiveStream, StreamBroadcast, StreamViewer } = require('../src');
+const Av1 = require('../src/client/voice/media/Av1');
 const H264 = require('../src/client/voice/media/H264');
+const H265 = require('../src/client/voice/media/H265');
 const { IvfReader, ivfFrame, ivfHeader } = require('../src/client/voice/media/Ivf');
 const { JitterBuffer } = require('../src/client/voice/media/JitterBuffer');
 const { MediaConnection, VoiceOpcodes } = require('../src/client/voice/media/MediaConnection');
+const { ViewerMediaConnection } = require('../src/client/voice/media/MediaReceiver');
+const { OwnerMediaConnection } = require('../src/client/voice/media/MediaSender');
 const { OggOpusReader, SILENCE_FRAME, oggCrc } = require('../src/client/voice/media/Ogg');
 const {
   RtpCrypto,
@@ -24,6 +28,8 @@ const {
   rtpHeader,
   senderReport,
 } = require('../src/client/voice/media/Rtp');
+const Vp8 = require('../src/client/voice/media/Vp8');
+const Vp9 = require('../src/client/voice/media/Vp9');
 const handlers = require('../src/client/websocket/handlers');
 
 const readyShard = { id: 0, checkReady() {} };
@@ -80,7 +86,17 @@ test('stream keys: guild, call and test keys parse and format, anything else is 
   assert.deepEqual(GoLiveStream.parseKey('test:3'), { type: 'test', guildId: null, channelId: null, ownerId: '3' });
   assert.equal(GoLiveStream.formatKey({ type: 'guild', guildId: '1', channelId: '2', ownerId: '3' }), 'guild:1:2:3');
   assert.equal(GoLiveStream.formatKey({ type: 'call', channelId: '2', ownerId: '3' }), 'call:2:3');
-  for (const key of ['guild:1:2', 'call:2', 'guild:1::3', 'voice:1:2:3', '', null]) {
+  for (const key of [
+    'guild:1:2',
+    'call:2',
+    'guild:1::3',
+    'voice:1:2:3',
+    'test:/../../users/@me#',
+    'guild:1:../2:3',
+    'call:abc:123',
+    '',
+    null,
+  ]) {
     assert.throws(() => GoLiveStream.parseKey(key), { code: 'StreamKeyInvalid' }, String(key));
   }
 });
@@ -1031,4 +1047,318 @@ test('a held frame makes the broadcast wait for the next keyframe, and READY end
   handlers.READY(client, { d: { user: { id: '1', username: 'me' }, guilds: [] } }, readyShard);
   assert.deepEqual(ended, ['session_replaced']);
   assert.equal(client.streams.cache.size, 0);
+});
+
+test('re-opening or re-watching right after close waits for STREAM_DELETE instead of falsely refusing', async () => {
+  const { client, ops, dispatch } = streamingClient({ ownerStreaming: true });
+  const watching = client.streams.watch('guild:10:11:2');
+  await tick();
+  dispatch('STREAM_CREATE', created('guild:10:11:2'));
+  dispatch('STREAM_SERVER_UPDATE', server('guild:10:11:2'));
+  const first = await watching;
+  ops.length = 0;
+
+  // Stop, then watch immediately before Discord sends STREAM_DELETE for the old op 19.
+  first.stop();
+  assert.deepEqual(ops.shift(), { op: 19, d: { stream_key: 'guild:10:11:2' } });
+  const rewatch = client.streams.watch('guild:10:11:2');
+  await tick();
+  assert.equal(ops.length, 0, 'op 20 waits until the prior op 19 delete is acknowledged');
+  dispatch('STREAM_DELETE', { stream_key: 'guild:10:11:2', reason: 'user_requested' });
+  await tick();
+  assert.deepEqual(ops.shift(), { op: 20, d: { stream_key: 'guild:10:11:2' } });
+  dispatch('STREAM_CREATE', created('guild:10:11:2'));
+  dispatch('STREAM_SERVER_UPDATE', server('guild:10:11:2'));
+  const second = await rewatch;
+  assert.ok(second instanceof StreamViewer);
+  second.stop();
+  client.destroy();
+});
+
+test('double server failover cancels the stale connect timeout and keeps the healthy connection', async () => {
+  const { client, media, dispatch } = streamingClient();
+  let connections = 0;
+  client.streams._createConnection = options => {
+    const connection = new EventEmitter();
+    connections++;
+    const index = connections;
+    Object.assign(connection, {
+      options,
+      destroyed: false,
+      stats: {},
+      connect() {
+        // First connection (initial) and third connection (srv-2) become ready; second (srv-1) stalls.
+        if (index !== 2) setImmediate(() => connection.emit('ready', { videoCodec: 'H264', daveProtocolVersion: 1 }));
+      },
+      destroy() {
+        connection.destroyed = true;
+      },
+    });
+    media.push(connection);
+    return connection;
+  };
+  const live = client.streams.goLive('11');
+  await tick();
+  dispatch('STREAM_CREATE', created('guild:10:11:1'));
+  dispatch('STREAM_SERVER_UPDATE', server('guild:10:11:1', 'rtc-0.example'));
+  const broadcast = await live;
+  const ended = [];
+  broadcast.on('end', reason => ended.push(reason));
+
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    dispatch('STREAM_SERVER_UPDATE', server('guild:10:11:1', 'rtc-1.example'));
+    assert.equal(media[1].destroyed, false);
+    // Second failover arrives while rtc-1 is still connecting: rtc-1 is cancelled and destroyed.
+    dispatch('STREAM_SERVER_UPDATE', server('guild:10:11:1', 'rtc-2.example'));
+    await tick();
+    mock.timers.tick(20_001);
+    await tick();
+    assert.equal(media[1].destroyed, true);
+    assert.equal(broadcast._cancelConnect, null);
+    assert.equal(broadcast.connection, media[2]);
+    assert.equal(media[2].destroyed, false);
+    assert.equal(broadcast.ended, false);
+    assert.deepEqual(ended, []);
+  } finally {
+    mock.timers.reset();
+  }
+  broadcast.end();
+  client.destroy();
+});
+
+test('play aborts idle sibling inputs on error or broadcast.end() and sends no post-sleep frames', async () => {
+  const { client, media, broadcast } = await liveBroadcast({ fps: 20 });
+  const idleVideo = new PassThrough();
+  const badAudio = Readable.from([Buffer.from('not an ogg stream')]);
+  await assert.rejects(broadcast.play(idleVideo, { audio: badAudio }), { code: 'StreamInputInvalid' });
+  assert.equal(idleVideo.destroyed, true, 'sibling input is destroyed when peer fails');
+  assert.equal(broadcast.playing, false);
+
+  // Audio fails while video is sleeping between frame 0 and frame 1: frame 1 is not sent.
+  media[0].frames.length = 0;
+  async function* twoFrames() {
+    yield Buffer.concat([annexB([SPS, PPS, idrSlice(40)]), annexB([pSlice(1)])]);
+  }
+  async function* failSoon() {
+    await sleep(10);
+    throw new Error('audio failed');
+  }
+  await assert.rejects(broadcast.play(twoFrames(), { audio: failSoon() }), { message: 'audio failed' });
+  assert.equal(media[0].frames.length, 1, 'no frame sent after abort during sleep');
+
+  // Calling broadcast.end() while input is idle resolves play() immediately.
+  const quiet = new PassThrough();
+  const running = broadcast.play(quiet);
+  await tick();
+  broadcast.end();
+  await running;
+  assert.equal(broadcast.playing, false);
+  assert.equal(quiet.destroyed, true);
+  client.destroy();
+});
+
+test('missing shard, preview/option validation, and request timeout cleanup behave cleanly', async () => {
+  const { client, ops, dispatch } = streamingClient();
+  // Option validation rejects non-positive / non-finite numbers and test previews.
+  for (const options of [
+    { width: 0 },
+    { height: -1 },
+    { fps: 0 },
+    { fps: Number.NaN },
+    { maxBitrate: Number.POSITIVE_INFINITY },
+    { width: 0, height: 0, layers: [{ width: 640, height: 360, quality: 50 }] },
+  ]) {
+    await assert.rejects(client.streams.goLive('11', options), { code: 'InvalidType' });
+  }
+  await assert.rejects(client.streams.fetchPreview('test:123'), { code: 'StreamTypeUnsupported' });
+
+  // Missing shard rejects cleanly without leaking _pending.
+  client.ws.shards.clear();
+  await assert.rejects(client.streams.goLive('11'), { code: 'StreamConnectionFailed' });
+  assert.equal(client.streams._pending.size, 0);
+
+  // setPreview rejects null image and ended broadcasts.
+  client.ws.shards.set(0, { id: 0, send: payload => ops.push(payload) });
+  // Request timeout after STREAM_CREATE cleans cache and sends op 19 so Discord closes the half-open stream.
+  ops.length = 0;
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const timedOut = client.streams.goLive('11');
+    await tick();
+    dispatch('STREAM_CREATE', created('guild:10:11:1'));
+    mock.timers.tick(15_001);
+    await assert.rejects(timedOut, { code: 'StreamTimeout' });
+    assert.equal(client.streams.cache.size, 0);
+    assert.deepEqual(ops.at(-1), { op: 19, d: { stream_key: 'guild:10:11:1' } });
+    dispatch('STREAM_DELETE', { stream_key: 'guild:10:11:1', reason: 'user_requested' });
+  } finally {
+    mock.timers.reset();
+  }
+
+  const live = client.streams.goLive('11');
+  await tick();
+  dispatch('STREAM_CREATE', created('guild:10:11:1'));
+  dispatch('STREAM_SERVER_UPDATE', server('guild:10:11:1'));
+  const broadcast = await live;
+  await assert.rejects(broadcast.setPreview(null), { code: 'InvalidType' });
+  broadcast.end();
+  await assert.rejects(broadcast.setPreview(Buffer.from([0xff, 0xd8])), { code: 'StreamEnded' });
+  client.destroy();
+});
+
+test('MediaConnection splits roles, survives malformed DAVE/RTCP, upgrades DAVE 0->1, gates PLI, and detects dead heartbeats', () => {
+  const { connection: owner } = mediaConnection('owner');
+  const { connection: viewer, sent: viewerSent } = mediaConnection('viewer');
+  assert.ok(owner instanceof OwnerMediaConnection && owner instanceof MediaConnection);
+  assert.ok(viewer instanceof ViewerMediaConnection && viewer instanceof MediaConnection);
+
+  // Truncated RTCP Generic NACK (8 bytes) does not crash owner.
+  const srv = new RtpCrypto(Buffer.alloc(32, 7));
+  owner.onSessionDescription({ ...description, dave_protocol_version: 0 });
+  clearInterval(owner.senderReports);
+  assert.doesNotThrow(() => owner.onUdp(srv.encryptRtcp(Buffer.from([0x81, 205, 0x00, 0x01, 0, 0, 0, 9]))));
+
+  // DAVE starts at 0 and upgrades cleanly via DavePrepareEpoch (epoch 1 -> sends key package).
+  viewer.onSessionDescription({ ...description, dave_protocol_version: 0 });
+  clearInterval(viewer.receivePoll);
+  viewerSent.length = 0;
+  viewer.onPacket({ op: VoiceOpcodes.DavePrepareEpoch, d: { epoch: 1, protocol_version: 1 } });
+  assert.equal(viewerSent.filter(([op]) => op === VoiceOpcodes.DaveMlsKeyPackage).length, 1);
+
+  // Malformed / throwing DAVE binary frames never throw uncaught.
+  viewer.dave.session.processProposals = () => {
+    throw new Error('Failed to process proposals: NoGroup');
+  };
+  assert.doesNotThrow(() => viewer.onBinary(VoiceOpcodes.DaveMlsProposals, Buffer.alloc(0)));
+  assert.doesNotThrow(() => viewer.onBinary(VoiceOpcodes.DaveMlsProposals, Buffer.from([0, 1, 2])));
+  assert.doesNotThrow(() => viewer.onBinary(VoiceOpcodes.DaveMlsWelcome, Buffer.from([0])));
+
+  // Single-layer streams:[{ active: false }] with video_ssrc clears instead of falling back to video_ssrc.
+  viewer.onPacket({
+    op: VoiceOpcodes.Video,
+    d: { user_id: '2', video_ssrc: 21, streams: [{ ssrc: 21, rtx_ssrc: 22, active: false }] },
+  });
+  assert.equal(viewer.selected.has('2'), false);
+  assert.equal(viewer.videoUsers.size, 0);
+
+  // PLI is held until DAVE is ready, then fired on transition.
+  viewer.dave.session.ready = false;
+  viewer.onPacket({
+    op: VoiceOpcodes.Video,
+    d: { user_id: '2', video_ssrc: 21, streams: [{ ssrc: 21, rtx_ssrc: 22, active: true }] },
+  });
+  viewer.udpSent.length = 0;
+  const pkt = srv.encryptRtp(
+    rtpHeader({ payloadType: 101, sequence: 1, timestamp: 900, ssrc: 21, marker: true }),
+    Buffer.concat([SPS, TRAILER]),
+  );
+  viewer.onUdp(pkt);
+  assert.equal(viewer.stats.keyframeRequests, 0, 'no PLI wasted while DAVE is not ready');
+  viewer.dave.session.ready = true;
+  viewer.onBinary(VoiceOpcodes.DaveMlsWelcome, Buffer.from([0, 0, 9]));
+  assert.equal(viewer.stats.keyframeRequests, 1, 'PLI fires as soon as DAVE becomes ready');
+
+  // Missed heartbeat ACKs close the connection with code 4000.
+  const closes = [];
+  owner.on('close', code => closes.push(code));
+  mock.timers.enable({ apis: ['setInterval'] });
+  try {
+    owner.onPacket({ op: VoiceOpcodes.Hello, d: { heartbeat_interval: 100 } });
+    mock.timers.tick(100);
+    owner.onPacket({ op: VoiceOpcodes.HeartbeatAck, d: {} });
+    mock.timers.tick(100);
+    assert.equal(owner.closed, false, 'ACK kept connection alive');
+    mock.timers.tick(200);
+    assert.deepEqual(closes, [4000], 'two unacked heartbeats close the socket');
+  } finally {
+    mock.timers.reset();
+  }
+  viewer.destroy();
+  owner.destroy();
+});
+
+test('JitterBuffer evicts pre-join orphans before wrap, recovers from sequence jumps, and skips NACKs when maxNacks is 0', () => {
+  const jb = new JitterBuffer({ isFrameStart: H264.isFrameStart });
+  const midFrag = Buffer.from([0x7c, 0x05, 0xaa, 0xbb]);
+  const endFrag = Buffer.from([0x7c, 0x45, 0xcc, 0xdd]);
+  const singleNal = Buffer.from([0x65, 0x88, 0x11, 0x22]);
+  jb.push({ sequence: 100, timestamp: 1000, marker: false }, midFrag, 0);
+  jb.push({ sequence: 101, timestamp: 1000, marker: true }, endFrag, 0);
+  jb.push({ sequence: 102, timestamp: 2000, marker: true }, singleNal, 0);
+  assert.equal(jb.poll(0).frames.length, 1);
+  assert.equal(jb.packets.size, 0, 'pre-join orphan packets were evicted');
+
+  // Wrap all the way back to sequence 100: fresh frame emits cleanly.
+  let seq = 103;
+  let ts = 3000;
+  for (let index = 0; index < 65_533; index++) {
+    jb.push({ sequence: seq, timestamp: ts, marker: true }, singleNal, index);
+    jb.poll(index);
+    seq = (seq + 1) & 0xffff;
+    ts += 1000;
+  }
+  jb.push({ sequence: 100, timestamp: ts, marker: true }, singleNal, 70_000);
+  assert.equal(jb.poll(70_000).frames.length, 1, 'wrapped sequence 100 is not shadowed by stale orphan');
+
+  // Sequence jump across half the 16-bit space (+33000) resyncs instead of dropping forever.
+  let emitted = 0;
+  for (let index = 0; index < 40; index++) {
+    jb.push(
+      { sequence: (100 + 33_000 + index) & 0xffff, timestamp: ts + (index + 1) * 1000, marker: true },
+      singleNal,
+      80_000 + index,
+    );
+    emitted += jb.poll(80_000 + index).frames.length;
+  }
+  assert.ok(emitted > 0, 'recovered after 33000-packet jump');
+
+  // Audio jitter buffer (maxNacks: 0) never populates NACK tracking on gaps.
+  const audioJb = new JitterBuffer({ isFrameStart: () => true, maxDelay: 100, maxNacks: 0 });
+  audioJb.push({ sequence: 1, timestamp: 0, marker: true }, singleNal, 0);
+  audioJb.push({ sequence: 5, timestamp: 3840, marker: true }, singleNal, 0);
+  assert.equal(audioJb.nacks.size, 0);
+  assert.deepEqual(audioJb.poll(0).nack, []);
+});
+
+test('truncated codec payloads return null, empty VP9 returns [], and viewer streams bound memory under backpressure', async () => {
+  assert.equal(H264.depacketize([Buffer.from([24, 0x01, 0xf4, 0x65, 0x88])]), null);
+  assert.equal(H265.depacketize([Buffer.from([48 << 1, 1, 0x01, 0xf4, 0x26, 0x01])]), null);
+  assert.equal(Av1.depacketize([Buffer.from([0x00, 0xf4, 0x03, 0x30, 0x01])]), null);
+  assert.equal(Vp8.depacketize([Buffer.from([0x90, 0x80, 0x80])]), null);
+  assert.equal(Vp9.depacketize([Buffer.from([0x8c, 0x80])]), null);
+  assert.deepEqual(Vp9.packetize(Buffer.alloc(0), { pictureId: 1, keyframe: true, width: 100, height: 100 }), []);
+
+  // Backpressure on createVideoStream and createAudioStream caps queued bytes when consumer pauses.
+  const { client, media, dispatch } = streamingClient({ ownerStreaming: true });
+  const watching = client.streams.watch('guild:10:11:2');
+  await tick();
+  dispatch('STREAM_CREATE', created('guild:10:11:2'));
+  dispatch('STREAM_SERVER_UPDATE', server('guild:10:11:2'));
+  const viewer = await watching;
+  const videoStream = viewer.createVideoStream();
+  const audioStream = viewer.createAudioStream();
+  const bigFrame = Buffer.alloc(600_000, 1);
+  for (let index = 0; index < 20; index++) {
+    media[0].emit('frame', {
+      userId: '2',
+      codec: 'H264',
+      frame: bigFrame,
+      keyframe: index % 5 === 0,
+      timestamp: index * 3000,
+    });
+  }
+  assert.ok(
+    videoStream.readableLength <= videoStream.readableHighWaterMark + bigFrame.length,
+    'video buffer is bounded',
+  );
+  const opus = Buffer.alloc(1000, 0xfc);
+  for (let index = 0; index < 500; index++) {
+    media[0].emit('audio', { userId: '2', packet: opus, timestamp: index * 960 });
+  }
+  assert.ok(audioStream.readableLength <= audioStream.readableHighWaterMark + 2048, 'audio buffer is bounded');
+  videoStream.destroy();
+  audioStream.destroy();
+  viewer.stop();
+  client.destroy();
 });

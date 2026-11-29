@@ -231,17 +231,22 @@ function depacketize(payloads) {
     if (!payload.length) continue;
     const type = payload[0] & 0x1f;
     if (type === NalType.StapA) {
+      if (fragment) return null;
       let offset = 1;
       while (offset + 2 <= payload.length) {
         const size = payload.readUInt16BE(offset);
         offset += 2;
+        if (size === 0 || offset + size > payload.length) return null;
         parts.push(START_CODE, payload.subarray(offset, offset + size));
         offset += size;
       }
     } else if (type === NalType.FuA) {
       if (payload.length < 2) return null;
       const fuHeader = payload[1];
-      if (fuHeader & 0x80) fragment = [Buffer.from([(payload[0] & 0xe0) | (fuHeader & 0x1f)])];
+      if (fuHeader & 0x80) {
+        if (fragment) return null;
+        fragment = [Buffer.from([(payload[0] & 0xe0) | (fuHeader & 0x1f)])];
+      }
       if (!fragment) return null;
       fragment.push(payload.subarray(2));
       if (fuHeader & 0x40) {
@@ -249,6 +254,7 @@ function depacketize(payloads) {
         fragment = null;
       }
     } else if (type >= 1 && type <= 23) {
+      if (fragment) return null;
       parts.push(START_CODE, payload);
     }
   }
@@ -271,7 +277,6 @@ function readAccessUnit(data, codec = 'H264') {
 
 module.exports = {
   AccessUnitReader,
-  AnnexBRules,
   readAccessUnit,
   MAX_PAYLOAD,
   NalType,

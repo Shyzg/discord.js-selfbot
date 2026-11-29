@@ -76,7 +76,11 @@ class DaveSession extends EventEmitter {
   }
 
   setExternalSender(payload) {
-    this.session?.setExternalSender(payload);
+    try {
+      this.session?.setExternalSender(payload);
+    } catch (error) {
+      if (this.listenerCount('error')) this.emit('error', error);
+    }
   }
 
   /**
@@ -127,12 +131,17 @@ class DaveSession extends EventEmitter {
    * @returns {?Buffer} The commit (and welcome) to send back, if any
    */
   processProposals(payload, connectedClients) {
-    if (!this.session) return null;
-    const { commit, welcome } = this.session.processProposals(payload.readUInt8(0), payload.subarray(1), [
-      ...connectedClients,
-    ]);
-    if (!commit) return null;
-    return welcome ? Buffer.concat([commit, welcome]) : commit;
+    if (!this.session || payload.length < 1) return null;
+    try {
+      const { commit, welcome } = this.session.processProposals(payload.readUInt8(0), payload.subarray(1), [
+        ...connectedClients,
+      ]);
+      if (!commit) return null;
+      return welcome ? Buffer.concat([commit, welcome]) : commit;
+    } catch (error) {
+      if (this.listenerCount('error')) this.emit('error', error);
+      return null;
+    }
   }
 
   processCommit(payload) {
@@ -144,6 +153,7 @@ class DaveSession extends EventEmitter {
   }
 
   processHandshake(payload, process) {
+    if (payload.length < 2) return { transitionId: 0, success: false };
     const transitionId = payload.readUInt16BE(0);
     if (!this.session) return { transitionId, success: false };
     try {

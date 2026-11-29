@@ -2,7 +2,7 @@
 
 const { Collection } = require('@discordjs/collection');
 const { ChannelType, PermissionFlagsBits } = require('discord-api-types/v10');
-const { clearTimeout, setTimeout } = require('node:timers');
+const timers = require('node:timers');
 const BaseManager = require('./BaseManager');
 const { DEFAULT_VIEWER_CODECS, VideoCodecs } = require('../client/voice/media/Codecs');
 const { loadDavey } = require('../client/voice/media/Dave');
@@ -14,14 +14,16 @@ const { VoiceBasedChannelTypes } = require('../util/Constants');
 const Events = require('../util/Events');
 
 const REQUEST_TIMEOUT = 15_000;
+const CLOSE_TIMEOUT = 5_000;
 const StreamOpcodes = { Create: 18, Delete: 19, Watch: 20 };
+const isPositive = value => typeof value === 'number' && Number.isFinite(value) && value > 0;
 
 /**
  * Manages Go Live streams (user accounts only): the streams this session created or watches, going live, and
  * watching.
  * <info>Go Live needs a voice connection in the channel first (with `@discordjs/voice`, see
- * {@link Guild#voiceAdapterCreator}) and the `@snazzah/davey` package for end-to-end encryption. Video is H264 only,
- * with no stream audio.</info>
+ * {@link Guild#voiceAdapterCreator}) and the `@snazzah/davey` package for end-to-end encryption. Supports H264,
+ * H265, VP8, VP9, AV1 video, simulcast layers, and Ogg Opus stream audio.</info>
  * @extends {BaseManager}
  */
 class StreamManager extends BaseManager {
@@ -40,6 +42,13 @@ class StreamManager extends BaseManager {
      * @private
      */
     this._pending = new Map();
+
+    /**
+     * Streams whose local delete (op 19) has not been acknowledged by STREAM_DELETE yet, keyed by stream key
+     * @type {Map<string, Object>}
+     * @private
+     */
+    this._closing = new Map();
 
     /**
      * Open broadcasts and viewers, keyed by stream key
@@ -106,6 +115,14 @@ class StreamManager extends BaseManager {
         'video codec streams support (H264, H265, VP8, VP9 or AV1)',
       );
     }
+    for (const [name, value] of [
+      ['width', width],
+      ['height', height],
+      ['fps', fps],
+      ['maxBitrate', maxBitrate],
+    ]) {
+      if (!isPositive(value)) throw new DiscordjsTypeError(ErrorCodes.InvalidType, name, 'positive number');
+    }
     const lower = Array.isArray(layers)
       ? layers.map(layer => ({
           width: layer?.width,
@@ -117,7 +134,7 @@ class StreamManager extends BaseManager {
     const qualities = lower?.map(layer => layer.quality) ?? [];
     if (
       !lower ||
-      lower.some(layer => !(layer.width > 0 && layer.height > 0 && layer.maxBitrate > 0)) ||
+      lower.some(layer => !(isPositive(layer.width) && isPositive(layer.height) && isPositive(layer.maxBitrate))) ||
       qualities.some(quality => !Number.isInteger(quality) || quality < 1 || quality > 99) ||
       new Set(qualities).size !== qualities.length
     ) {
@@ -226,7 +243,8 @@ class StreamManager extends BaseManager {
    */
   async fetchPreview(stream) {
     const key = this._resolveKey(stream);
-    GoLiveStream.parseKey(key);
+    const parts = GoLiveStream.parseKey(key);
+    if (parts.type === 'test') throw new DiscordjsError(ErrorCodes.StreamTypeUnsupported, parts.type);
     const { url } = await this.client.rest.get(`/streams/${key}/preview`);
     return url;
   }
@@ -292,12 +310,41 @@ class StreamManager extends BaseManager {
     }
   }
 
-  _send(guild, payload) {
+  _shard(guild) {
     // Calls have no guild; user accounts run one shard.
-    const shard = guild?.shard ?? this.client.ws.shards.first();
+    return guild?.shard ?? this.client.ws.shards.first() ?? null;
+  }
+
+  _send(guild, payload) {
+    const shard = this._shard(guild);
+    if (!shard) return false;
     Promise.resolve(shard.send(payload)).catch(error => {
       if (!this.client.ws.destroyed) this.client.emit(Events.ShardError, error, shard.id);
     });
+    return true;
+  }
+
+  /**
+   * Sends op 19 (Delete) and tracks the in-flight close until Discord replies with STREAM_DELETE so an immediate
+   * re-create or re-watch does not race with the old delete.
+   * @param {?Guild} guild The guild, or `null` for a call
+   * @param {string} key The stream key
+   * @private
+   */
+  _closeSession(guild, key) {
+    if (!this._send(guild, { op: StreamOpcodes.Delete, d: { stream_key: key } })) return;
+    if (this._closing.has(key)) return;
+    let resolve;
+    const promise = new Promise(done => {
+      resolve = done;
+    });
+    const timer = timers
+      .setTimeout(() => {
+        this._closing.delete(key);
+        resolve();
+      }, CLOSE_TIMEOUT)
+      .unref();
+    this._closing.set(key, { promise, resolve, timer });
   }
 
   /**
@@ -312,21 +359,47 @@ class StreamManager extends BaseManager {
     if (this._pending.has(key) || this._sessions.has(key)) {
       return Promise.reject(new DiscordjsError(ErrorCodes.StreamAlreadyOpen));
     }
+    if (!this._shard(guild)) {
+      return Promise.reject(new DiscordjsError(ErrorCodes.StreamConnectionFailed, 'no active gateway shard'));
+    }
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this._pending.delete(key);
-        reject(new DiscordjsError(ErrorCodes.StreamTimeout));
-      }, REQUEST_TIMEOUT).unref();
-      this._pending.set(key, { created: null, server: null, resolve, reject, timer });
-      this._send(guild, payload);
+      const pending = { created: null, server: null, resolve, reject, timer: null };
+      this._pending.set(key, pending);
+      const sendRequest = () => {
+        if (this._pending.get(key) !== pending) return;
+        if (!this._send(guild, payload)) {
+          this._pending.delete(key);
+          reject(new DiscordjsError(ErrorCodes.StreamConnectionFailed, 'no active gateway shard'));
+          return;
+        }
+        pending.timer = timers
+          .setTimeout(() => {
+            this._pending.delete(key);
+            if (pending.created) {
+              this.cache.delete(key);
+              this._closeSession(guild, key);
+            }
+            reject(new DiscordjsError(ErrorCodes.StreamTimeout));
+          }, REQUEST_TIMEOUT)
+          .unref();
+      };
+      const closing = this._closing.get(key);
+      if (closing) closing.promise.then(sendRequest);
+      else sendRequest();
     });
   }
 
   _settle(key) {
     const pending = this._pending.get(key);
     if (!pending?.created || !pending.server?.endpoint) return;
-    clearTimeout(pending.timer);
+    timers.clearTimeout(pending.timer);
     this._pending.delete(key);
+    const closing = this._closing.get(key);
+    if (closing) {
+      timers.clearTimeout(closing.timer);
+      this._closing.delete(key);
+      closing.resolve();
+    }
     pending.resolve({ created: pending.created, server: pending.server });
   }
 
@@ -348,9 +421,17 @@ class StreamManager extends BaseManager {
   }
 
   _onDelete(data) {
+    const closing = this._closing.get(data.stream_key);
+    if (closing) {
+      timers.clearTimeout(closing.timer);
+      this._closing.delete(data.stream_key);
+      closing.resolve();
+      // This STREAM_DELETE acknowledged our own op 19; any queued reopen in _pending has not been sent yet.
+      if (!this._sessions.has(data.stream_key)) return;
+    }
     const pending = this._pending.get(data.stream_key);
     if (pending) {
-      clearTimeout(pending.timer);
+      timers.clearTimeout(pending.timer);
       this._pending.delete(data.stream_key);
       pending.reject(new DiscordjsError(ErrorCodes.StreamRefused, data.reason ?? 'unknown'));
     }
@@ -362,8 +443,13 @@ class StreamManager extends BaseManager {
    * @private
    */
   _clear(reason = 'client_destroyed') {
+    for (const closing of this._closing.values()) {
+      timers.clearTimeout(closing.timer);
+      closing.resolve();
+    }
+    this._closing.clear();
     for (const pending of this._pending.values()) {
-      clearTimeout(pending.timer);
+      timers.clearTimeout(pending.timer);
       pending.reject(new DiscordjsError(ErrorCodes.StreamEnded));
     }
     this._pending.clear();

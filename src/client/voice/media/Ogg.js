@@ -80,8 +80,9 @@ class OggOpusReader {
   push(chunk) {
     this.data = this.data.length ? Buffer.concat([this.data, chunk]) : Buffer.from(chunk);
     const packets = [];
-    while (this.data.length >= PAGE_HEADER_LENGTH) {
+    while (this.data.length >= 4) {
       if (!this.data.subarray(0, 4).equals(CAPTURE)) throw new DiscordjsError(ErrorCodes.StreamInputInvalid, INVALID);
+      if (this.data.length < PAGE_HEADER_LENGTH) break;
       const headerLength = PAGE_HEADER_LENGTH + this.data[26];
       if (this.data.length < headerLength) break;
       const table = this.data.subarray(PAGE_HEADER_LENGTH, headerLength);
@@ -131,16 +132,6 @@ class OggOpusReader {
     const samples = opusSamples(packet);
     packets.push({ packet, sample: this.sample, samples });
     this.sample += samples;
-  }
-
-  /**
-   * Ends the stream. A packet cut short is dropped.
-   * @returns {Array} No packets
-   */
-  end() {
-    this.data = Buffer.alloc(0);
-    this.partial = null;
-    return [];
   }
 }
 

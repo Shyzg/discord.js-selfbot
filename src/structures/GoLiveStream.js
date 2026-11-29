@@ -13,6 +13,8 @@ const { DiscordjsTypeError, ErrorCodes } = require('../errors');
  * @property {Snowflake} ownerId The user who is streaming
  */
 
+const SNOWFLAKE = /^\d+$/;
+
 /**
  * @param {string} key The stream key
  * @returns {?StreamKeyData}
@@ -20,13 +22,13 @@ const { DiscordjsTypeError, ErrorCodes } = require('../errors');
  */
 function parseStreamKey(key) {
   const parts = typeof key === 'string' ? key.split(':') : [];
-  const [type] = parts;
-  if (parts.some(part => !part)) return null;
-  if (type === 'guild' && parts.length === 4) {
-    return { type, guildId: parts[1], channelId: parts[2], ownerId: parts[3] };
+  const [type, ...ids] = parts;
+  if (!ids.length || ids.some(id => !SNOWFLAKE.test(id))) return null;
+  if (type === 'guild' && ids.length === 3) {
+    return { type, guildId: ids[0], channelId: ids[1], ownerId: ids[2] };
   }
-  if (type === 'call' && parts.length === 3) return { type, guildId: null, channelId: parts[1], ownerId: parts[2] };
-  if (type === 'test' && parts.length === 2) return { type, guildId: null, channelId: null, ownerId: parts[1] };
+  if (type === 'call' && ids.length === 2) return { type, guildId: null, channelId: ids[0], ownerId: ids[1] };
+  if (type === 'test' && ids.length === 1) return { type, guildId: null, channelId: null, ownerId: ids[0] };
   return null;
 }
 
@@ -170,4 +172,4 @@ class GoLiveStream extends Base {
   }
 }
 
-module.exports = { GoLiveStream, parseStreamKey };
+module.exports = { GoLiveStream };

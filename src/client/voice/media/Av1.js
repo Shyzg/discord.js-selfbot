@@ -110,8 +110,9 @@ function packetize(frame, keyframe, maxPayload = MAX_PAYLOAD) {
         continue;
       }
       const piece = element.subarray(offset, offset + room);
-      parts.push(writeLeb128(piece.length), piece);
-      size += writeLeb128(piece.length).length + piece.length;
+      const prefix = writeLeb128(piece.length);
+      parts.push(prefix, piece);
+      size += prefix.length + piece.length;
       offset += piece.length;
       if (offset < element.length) flush(true);
     }
@@ -159,6 +160,7 @@ function depacketize(payloads) {
       const length = readLeb128(payload, offset);
       if (!length) return null;
       offset += length.length;
+      if (offset + length.value > payload.length) return null;
       pieces.push(payload.subarray(offset, offset + length.value));
       offset += length.value;
     }
@@ -179,12 +181,14 @@ function depacketize(payloads) {
   if (pending || !elements.length) return null;
   const parts = [];
   for (const [index, element] of elements.entries()) {
+    if (!element.length) return null;
     const header = element[0];
+    if (header & HAS_EXTENSION && element.length < 2) return null;
     const extension = header & HAS_EXTENSION ? element[1] : null;
     let payload = element.subarray(extension === null ? 1 : 2);
     if (header & HAS_SIZE) {
       const size = readLeb128(payload, 0);
-      if (!size) return null;
+      if (!size || size.length + size.value > payload.length) return null;
       payload = payload.subarray(size.length, size.length + size.value);
     }
     if (index === elements.length - 1) {
@@ -238,7 +242,6 @@ module.exports = {
   isKeyframe,
   packetize,
   parseObus,
-  readLeb128,
   toTemporalUnit,
   writeLeb128,
 };

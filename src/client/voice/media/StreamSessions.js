@@ -4,7 +4,7 @@ const { Buffer } = require('node:buffer');
 const crypto = require('node:crypto');
 const EventEmitter = require('node:events');
 const { Readable } = require('node:stream');
-const { clearTimeout, setTimeout } = require('node:timers');
+const timers = require('node:timers');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { VideoCodecs } = require('./Codecs');
 const { AccessUnitReader, readAccessUnit } = require('./H264');
@@ -16,7 +16,47 @@ const Events = require('../../../util/Events');
 const { resolveImage } = require('../../../util/DataResolver');
 
 const CONNECT_TIMEOUT = 20_000;
-const StreamOpcodes = { Delete: 19, SetPaused: 22 };
+const VIDEO_HIGH_WATER_MARK = 2 * 1024 * 1024;
+const AUDIO_HIGH_WATER_MARK = 256 * 1024;
+const StreamOpcodes = { SetPaused: 22 };
+
+/**
+ * Reads an async iterable chunk by chunk while letting an abort signal unblock a stalled source immediately.
+ * @param {AsyncIterable} input The input stream or iterable
+ * @param {AbortSignal} signal The signal that stops reading
+ * @private
+ */
+async function* readChunks(input, signal) {
+  const iterator = input[Symbol.asyncIterator]();
+  let onAbort;
+  const aborted = new Promise(resolve => {
+    if (signal.aborted) {
+      resolve({ done: true });
+    } else {
+      onAbort = () => resolve({ done: true });
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+  try {
+    while (!signal.aborted) {
+      const pending = iterator.next();
+      // biome-ignore lint/performance/noAwaitInLoops: chunks are consumed in order
+      const next = await Promise.race([pending, aborted]);
+      if (signal.aborted) {
+        pending.catch(() => {});
+        break;
+      }
+      if (next.done) break;
+      yield next.value;
+    }
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+    if (signal.aborted) {
+      if (typeof input.destroy === 'function') input.destroy();
+      else Promise.resolve(iterator.return?.()).catch(() => {});
+    }
+  }
+}
 
 /**
  * The media side of a Go Live stream: its own connection to the stream's RTC server.
@@ -69,6 +109,7 @@ class StreamSession extends EventEmitter {
     this.quality = quality;
     this.connection = null;
     this.server = null;
+    this._cancelConnect = null;
   }
 
   /**
@@ -106,6 +147,7 @@ class StreamSession extends EventEmitter {
    */
   _connect(server) {
     this.server = server;
+    this._cancelConnect?.();
     const previous = this.connection;
     if (previous) {
       previous.removeAllListeners();
@@ -132,12 +174,30 @@ class StreamSession extends EventEmitter {
       this.manager.client.emit(Events.Debug, `[STREAM] ${this.role} media error: ${error.message}`);
     });
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      let settled = false;
+      const cleanup = () => {
+        timers.clearTimeout(timer);
+        connection.off('ready', onReady);
+        connection.off('close', onClose);
+        if (this._cancelConnect === cancel) this._cancelConnect = null;
+      };
+      const cancel = () => {
+        if (settled) return;
+        settled = true;
         cleanup();
-        connection.destroy();
-        reject(new DiscordjsError(ErrorCodes.StreamTimeout));
-      }, CONNECT_TIMEOUT).unref();
+      };
+      const timer = timers
+        .setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          connection.destroy();
+          reject(new DiscordjsError(ErrorCodes.StreamTimeout));
+        }, CONNECT_TIMEOUT)
+        .unref();
       const onReady = description => {
+        if (settled) return;
+        settled = true;
         cleanup();
         if (this.role === 'owner' && description.videoCodec && description.videoCodec !== this.video.codec) {
           connection.destroy();
@@ -162,14 +222,12 @@ class StreamSession extends EventEmitter {
         resolve(this);
       };
       const onClose = code => {
+        if (settled) return;
+        settled = true;
         cleanup();
         reject(new DiscordjsError(ErrorCodes.StreamConnectionFailed, code ?? lastError?.message ?? 'unknown'));
       };
-      const cleanup = () => {
-        clearTimeout(timer);
-        connection.off('ready', onReady);
-        connection.off('close', onClose);
-      };
+      this._cancelConnect = cancel;
       connection.once('ready', onReady);
       connection.once('close', onClose);
       connection.connect();
@@ -185,6 +243,7 @@ class StreamSession extends EventEmitter {
     if (this.ended) return;
     if (!server.endpoint) {
       // The server went away; another update brings the next one.
+      this._cancelConnect?.();
       this.connection?.removeAllListeners();
       this.connection?.destroy();
       this.connection = null;
@@ -193,7 +252,11 @@ class StreamSession extends EventEmitter {
     }
     // Pausing also sends an update; only a new server or token means reconnecting.
     if (this.connection && server.endpoint === this.server?.endpoint && server.token === this.server?.token) return;
-    this._connect(server).catch(error => this._end(error.message));
+    const attempt = this._connect(server);
+    const active = this.connection;
+    attempt.catch(error => {
+      if (this.connection === active) this._end(error.message);
+    });
   }
 
   /**
@@ -204,6 +267,8 @@ class StreamSession extends EventEmitter {
   _end(reason) {
     if (this.ended) return;
     this.ended = true;
+    this._cancelConnect?.();
+    this._abortPlay?.();
     this.connection?.removeAllListeners();
     this.connection?.destroy();
     this.manager._sessions.delete(this.key);
@@ -217,7 +282,7 @@ class StreamSession extends EventEmitter {
 
   _close() {
     if (this.ended) return;
-    this.manager._send(this.guild, { op: StreamOpcodes.Delete, d: { stream_key: this.key } });
+    this.manager._closeSession(this.guild, this.key);
     this._end('user_requested');
   }
 }
@@ -246,6 +311,7 @@ class StreamBroadcast extends StreamSession {
     this.audioTimestamp = Math.floor(Math.random() * 2 ** 32);
     // Per layer: whether it waits for a keyframe (at the start of an input, after a pause, after a held frame).
     this.awaitKeyframe = [];
+    this._abortPlay = null;
   }
 
   /**
@@ -280,27 +346,37 @@ class StreamBroadcast extends StreamSession {
     // A new input is a new encoder session: every layer starts at a keyframe.
     this.awaitKeyframe = videos.map(() => true);
     // One clock for video and audio, the same RTP timestamp for a picture on every layer; an input that fails stops
-    // the others.
-    const run = { start: Date.now(), stopped: false, base: this.timestamp };
+    // the others, and ending the broadcast stops them all immediately.
+    const abort = new AbortController();
+    const run = { start: Date.now(), stopped: false, base: this.timestamp, signal: abort.signal };
+    this._abortPlay = () => {
+      run.stopped = true;
+      abort.abort();
+    };
     const guard = promise =>
       promise.catch(error => {
         run.stopped = true;
+        abort.abort();
         throw error;
       });
-    const results = await Promise.allSettled([
-      ...videos.map((video, layer) => guard(this._playVideo(video, run, layer))),
-      ...(audio ? [guard(this._playAudio(audio, run))] : []),
-    ]);
-    this.playing = false;
-    const failure = results.find(result => result.status === 'rejected');
-    if (failure) throw failure.reason;
+    try {
+      const results = await Promise.allSettled([
+        ...videos.map((video, layer) => guard(this._playVideo(video, run, layer))),
+        ...(audio ? [guard(this._playAudio(audio, run))] : []),
+      ]);
+      const failure = results.find(result => result.status === 'rejected');
+      if (failure) throw failure.reason;
+    } finally {
+      this._abortPlay = null;
+      this.playing = false;
+    }
   }
 
   async _playVideo(input, run, layer) {
     const codec = VideoCodecs[this.video.codec];
     const reader = codec.input === 'annexb' ? new AccessUnitReader(codec.name) : new IvfReader(codec.name);
     const pacing = { run, layer, base: run.base, origin: null, elapsed: 0, index: 0 };
-    for await (const chunk of input) {
+    for await (const chunk of readChunks(input, run.signal)) {
       if (this.ended || run.stopped) return;
       await this._sendFrames(this._read(codec, reader, chunk), pacing);
     }
@@ -310,15 +386,22 @@ class StreamBroadcast extends StreamSession {
   async _playAudio(input, run) {
     const reader = new OggOpusReader();
     const pacing = { base: this.audioTimestamp, origin: null, marker: true, paused: false };
-    for await (const chunk of input) {
+    for await (const chunk of readChunks(input, run.signal)) {
       if (this.ended || run.stopped) return;
       for (const { packet, sample, samples } of reader.push(chunk)) {
         if (this.ended || run.stopped) return;
         pacing.origin ??= sample;
         const offset = sample - pacing.origin;
         const wait = run.start + (offset * 1000) / AUDIO_CLOCK_RATE - Date.now();
-        // biome-ignore lint/performance/noAwaitInLoops: packets go out one at a time, each at its time
-        if (wait > 0) await sleep(wait);
+        if (wait > 0) {
+          try {
+            // biome-ignore lint/performance/noAwaitInLoops: packets go out one at a time, each at its time
+            await sleep(wait, undefined, { signal: run.signal });
+          } catch {
+            return;
+          }
+        }
+        if (this.ended || run.stopped) return;
         const timestamp = (pacing.base + offset) >>> 0;
         this.audioTimestamp = (timestamp + samples) >>> 0;
         if (this.paused) {
@@ -380,8 +463,15 @@ class StreamBroadcast extends StreamSession {
       pacing.origin ??= time;
       pacing.elapsed = Math.max(pacing.elapsed, time - pacing.origin);
       const wait = pacing.run.start + pacing.elapsed - Date.now();
-      // biome-ignore lint/performance/noAwaitInLoops: frames go out one at a time, each at its time
-      if (wait > 0) await sleep(wait);
+      if (wait > 0) {
+        try {
+          // biome-ignore lint/performance/noAwaitInLoops: frames go out one at a time, each at its time
+          await sleep(wait, undefined, { signal: pacing.run.signal });
+        } catch {
+          return;
+        }
+      }
+      if (this.ended || pacing.run.stopped) return;
       const timestamp = (pacing.base + Math.round((pacing.elapsed * VIDEO_CLOCK_RATE) / 1000)) >>> 0;
       // The next input starts one frame after the latest frame of any layer.
       const next = (timestamp + Math.round(VIDEO_CLOCK_RATE / fps)) >>> 0;
@@ -413,8 +503,13 @@ class StreamBroadcast extends StreamSession {
    * @returns {Promise<this>}
    */
   async setPreview(image) {
+    if (this.ended) throw new DiscordjsError(ErrorCodes.StreamEnded);
+    const thumbnail = await resolveImage(image);
+    if (!thumbnail) {
+      throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'image', 'BufferResolvable or Base64Resolvable');
+    }
     await this.manager.client.rest.post(`/streams/${this.key}/preview`, {
-      body: { thumbnail: await resolveImage(image) },
+      body: { thumbnail },
     });
     return this;
   }
@@ -450,14 +545,23 @@ class StreamViewer extends StreamSession {
    * viewer.createVideoStream().pipe(fs.createWriteStream('stream.ivf'));
    */
   createVideoStream() {
-    const output = new Readable({ read() {} });
+    const output = new Readable({ highWaterMark: VIDEO_HIGH_WATER_MARK, read() {} });
     let codec = null;
     let last = null;
     let pts = 0;
-    const onFrame = ({ codec: name, frame, timestamp }) => {
+    let dropUntilKeyframe = false;
+    const onFrame = ({ codec: name, frame, keyframe, timestamp }) => {
       if (codec && name !== codec) {
         finish();
         return;
+      }
+      if (output.readableLength >= output.readableHighWaterMark) {
+        dropUntilKeyframe = true;
+        return;
+      }
+      if (dropUntilKeyframe) {
+        if (!keyframe) return;
+        dropUntilKeyframe = false;
       }
       if (!codec) {
         codec = name;
@@ -499,12 +603,13 @@ class StreamViewer extends StreamSession {
    * viewer.createAudioStream().pipe(fs.createWriteStream('stream.ogg'));
    */
   createAudioStream() {
-    const output = new Readable({ read() {} });
+    const output = new Readable({ highWaterMark: AUDIO_HIGH_WATER_MARK, read() {} });
     const serial = crypto.randomInt(0, 2 ** 32);
     let sequence = 0;
     let last = null;
     let start = 0;
     const onAudio = ({ packet, timestamp }) => {
+      if (last !== null && output.readableLength >= output.readableHighWaterMark) return;
       if (last === null) {
         output.push(
           oggPage({ type: HeaderType.First, granule: 0, serial, sequence: sequence++, packets: [opusHead()] }),
