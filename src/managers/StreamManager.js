@@ -58,7 +58,20 @@ class StreamManager extends BaseManager {
    * input or timed frames keep their own pace, and `fps` is only the rate viewers are told to expect
    * @property {number} [maxBitrate=2500000] The highest bitrate of the video, in bits per second
    * @property {string} [codec='H264'] The codec of the input: `H264`, `H265`, `VP8`, `VP9` or `AV1`
+   * @property {StreamLayerOptions[]} [layers=[]] Lower layers to send next to the main one (simulcast), each from an
+   * input of its own given to {@link StreamBroadcast#play}
    * @property {?string} [preferredRegion=null] The voice region to prefer for the stream
+   */
+
+  /**
+   * A lower layer of a broadcast's video.
+   * @typedef {Object} StreamLayerOptions
+   * @property {number} width The width of the layer's video
+   * @property {number} height The height of the layer's video
+   * @property {number} [quality=50] The layer's quality, from 1 to 99 and different for each layer; viewers ask for
+   * layers by quality, the main one being 100
+   * @property {number} [maxBitrate] The highest bitrate of the layer, in bits per second (by default the main layer's,
+   * in proportion to the pixels)
    */
 
   /**
@@ -76,13 +89,42 @@ class StreamManager extends BaseManager {
    */
   async goLive(
     channel,
-    { width = 1280, height = 720, fps = 30, maxBitrate = 2_500_000, codec = 'H264', preferredRegion = null } = {},
+    {
+      width = 1280,
+      height = 720,
+      fps = 30,
+      maxBitrate = 2_500_000,
+      codec = 'H264',
+      layers = [],
+      preferredRegion = null,
+    } = {},
   ) {
     if (!Object.hasOwn(VideoCodecs, codec)) {
       throw new DiscordjsTypeError(
         ErrorCodes.InvalidType,
         'codec',
         'video codec streams support (H264, H265, VP8, VP9 or AV1)',
+      );
+    }
+    const lower = Array.isArray(layers)
+      ? layers.map(layer => ({
+          width: layer?.width,
+          height: layer?.height,
+          quality: layer?.quality ?? 50,
+          maxBitrate: layer?.maxBitrate ?? Math.round((maxBitrate * layer?.width * layer?.height) / (width * height)),
+        }))
+      : null;
+    const qualities = lower?.map(layer => layer.quality) ?? [];
+    if (
+      !lower ||
+      lower.some(layer => !(layer.width > 0 && layer.height > 0 && layer.maxBitrate > 0)) ||
+      qualities.some(quality => !Number.isInteger(quality) || quality < 1 || quality > 99) ||
+      new Set(qualities).size !== qualities.length
+    ) {
+      throw new DiscordjsTypeError(
+        ErrorCodes.InvalidType,
+        'layers',
+        'list of { width, height, quality, maxBitrate } layers, each with its own quality from 1 to 99',
       );
     }
     const target = this._voiceConnection(channel);
@@ -116,7 +158,7 @@ class StreamManager extends BaseManager {
         rtcServerId: created.rtc_server_id,
         sessionId: target.sessionId,
         davey,
-        video: { width, height, fps, maxBitrate, codec },
+        video: { width, height, fps, maxBitrate, codec, layers: lower },
       }),
       server,
     );
@@ -126,6 +168,8 @@ class StreamManager extends BaseManager {
    * Options for watching a stream.
    * @typedef {Object} WatchOptions
    * @property {string[]} [codecs=['H264', 'VP8', 'VP9', 'H265', 'AV1']] The video codecs to accept, most wanted first
+   * @property {number} [quality=100] When the owner sends several layers, the one to take: the best at or below this
+   * quality, else the lowest
    */
 
   /**
@@ -139,7 +183,10 @@ class StreamManager extends BaseManager {
    * const viewer = await client.streams.watch(member.voice);
    * viewer.createVideoStream().pipe(ffplay.stdin);
    */
-  async watch(stream, { codecs = DEFAULT_VIEWER_CODECS } = {}) {
+  async watch(stream, { codecs = DEFAULT_VIEWER_CODECS, quality = 100 } = {}) {
+    if (!Number.isInteger(quality) || quality < 1 || quality > 100) {
+      throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'quality', 'whole number from 1 to 100');
+    }
     if (!Array.isArray(codecs) || !codecs.length || codecs.some(name => !Object.hasOwn(VideoCodecs, name))) {
       throw new DiscordjsTypeError(
         ErrorCodes.InvalidType,
@@ -166,6 +213,7 @@ class StreamManager extends BaseManager {
         sessionId: target.sessionId,
         davey,
         codecs: [...new Set(codecs)],
+        quality,
       }),
       server,
     );

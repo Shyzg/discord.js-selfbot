@@ -65,6 +65,8 @@ const Messages = {
   [DjsErrorCodes.StreamAlreadyPlaying]: 'This broadcast is already playing an input.',
   [DjsErrorCodes.StreamEnded]: 'This stream session has ended.',
   [DjsErrorCodes.StreamInputInvalid]: expected => `The input is not ${expected}.`,
+  [DjsErrorCodes.StreamLayerInputsMismatch]: (declared, given) =>
+    `The broadcast declares ${declared} lower layer(s), but play() got ${given} input(s) for them.`,
 
   [DjsErrorCodes.BanResolveId]: (ban = false) => `Couldn't resolve the user id to ${ban ? 'ban' : 'unban'}.`,
   [DjsErrorCodes.FetchBanResolveId]: "Couldn't resolve the user id to fetch the ban.",

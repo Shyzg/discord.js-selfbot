@@ -1830,9 +1830,15 @@ declare const h264: AsyncIterable<Buffer>;
   // @ts-expect-error streams have no such codec
   client.streams.goLive(voiceChannel, { codec: 'MPEG2' });
   expectType<Promise<StreamViewer>>(client.streams.watch(voiceState, { codecs: ['VP9', 'H264'] }));
+  expectType<Promise<StreamViewer>>(client.streams.watch(voiceState, { quality: 50 }));
+  expectType<Promise<StreamBroadcast>>(
+    client.streams.goLive(voiceChannel, { layers: [{ width: 640, height: 360, quality: 50, maxBitrate: 600_000 }] }),
+  );
   client.streams.goLive(voiceChannel).then(broadcast => {
     expectType<Promise<void>>(broadcast.play(h264));
     expectType<Promise<void>>(broadcast.play(h264, { audio: h264 }));
+    expectType<Promise<void>>(broadcast.play(h264, { layers: [h264] }));
+    broadcast.on('keyframeRequest', quality => expectType<number>(quality));
     expectType<Promise<void>>(
       broadcast.play([{ data: Buffer.alloc(0), time: 0 }] as unknown as AsyncIterable<StreamInputFrame>),
     );
@@ -1850,6 +1856,7 @@ declare const h264: AsyncIterable<Buffer>;
     });
     expectType<Readable>(viewer.createVideoStream());
     expectType<Readable>(viewer.createAudioStream());
+    expectType<StreamViewer>(viewer.setQuality(50));
     viewer.on('audio', packet => {
       expectType<Buffer>(packet.packet);
       expectType<number>(packet.timestamp);

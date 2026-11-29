@@ -102,8 +102,8 @@ function connect(role, options = {}) {
   connection.sendBinary = () => {};
   connection.udpSent = [];
   connection.sendUdp = packet => connection.udpSent.push(packet);
-  Object.assign(connection, { audioSsrc: role === 'owner' ? 20 : 11, videoSsrc: 21, rtxSsrc: 31 });
-  connection.layer = { type: 'video', rid: '100', ssrc: 21, rtx_ssrc: 31 };
+  connection.audioSsrc = role === 'owner' ? 20 : 11;
+  connection.assignLayers([{ type: 'video', rid: '100', ssrc: 21, rtx_ssrc: 31 }]);
   return connection;
 }
 

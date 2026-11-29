@@ -81,8 +81,10 @@ class MediaConnection extends EventEmitter {
    * @param {string} options.userId The client user's id
    * @param {string} options.daveGroupId The id of the DAVE (MLS) group
    * @param {'owner'|'viewer'} options.role Whether this connection sends or receives the stream
-   * @param {Object} [options.video] For the owner: `width`, `height`, `fps`, `maxBitrate` and `codec`
+   * @param {Object} [options.video] For the owner: `width`, `height`, `fps`, `maxBitrate`, `codec`, and `layers` (the
+   * lower layers, each with `width`, `height`, `maxBitrate` and `quality`)
    * @param {string[]} [options.codecs] For a viewer: the codecs it accepts, most wanted first
+   * @param {number} [options.quality=100] For a viewer: the layer to take, the best at or below this quality
    * @param {Object} [options.davey] The `@snazzah/davey` module
    */
   constructor(options) {
@@ -100,9 +102,33 @@ class MediaConnection extends EventEmitter {
     this.pendingDiscovery = null;
     this.ready = false;
     this.audioSsrc = 0;
-    this.videoSsrc = 0;
-    this.rtxSsrc = 0;
-    this.layer = null;
+    // The video layers an owner sends, the main one (rid 100) first, each with its own SSRCs and sending state.
+    const video = options.role === 'owner' ? options.video : null;
+    this.layers = (video ? [{ ...video, quality: 100 }, ...(video.layers ?? [])] : []).map(
+      ({ width, height, maxBitrate, quality }) => ({
+        rid: String(quality),
+        quality,
+        width,
+        height,
+        maxBitrate,
+        type: 'video',
+        ssrc: 0,
+        rtxSsrc: 0,
+        sequence: crypto.randomInt(0, 2 ** 16),
+        rtxSequence: crypto.randomInt(0, 2 ** 16),
+        pictureId: crypto.randomInt(0, 0x8000),
+        // Recently sent packets, by sequence number, for retransmission.
+        history: new Map(),
+        packetCount: 0,
+        octetCount: 0,
+        lastFrame: null,
+        // How much viewers want the layer, as the server says (op 15): at 0 it is not sent.
+        wanted: 100,
+      }),
+    );
+    // A viewer takes one layer of each user's video: user id -> its layers, and the SSRC selected.
+    this.userLayers = new Map();
+    this.selected = new Map();
     this.crypto = null;
     this.dave = null;
     this.description = null;
@@ -114,9 +140,6 @@ class MediaConnection extends EventEmitter {
     this.audioBuffers = new Map();
     // RTX SSRC -> primary video SSRC, from the server's Video payloads.
     this.rtxPrimaries = new Map();
-    // Recently sent video packets (owner), by sequence number, for retransmission.
-    this.history = new Map();
-    this.rtxSequence = crypto.randomInt(0, 2 ** 16);
     // The owner sends one codec; a viewer takes any codec it accepts, told apart by payload type.
     this.codec = VideoCodecs[options.video?.codec ?? 'H264'];
     this.acceptedCodecs = options.codecs ?? DEFAULT_VIEWER_CODECS;
@@ -126,15 +149,10 @@ class MediaConnection extends EventEmitter {
         [VideoCodecs[name].rtxPayloadType, { codec: VideoCodecs[name], repair: true }],
       ]),
     );
-    this.pictureId = crypto.randomInt(0, 0x8000);
     this.receivePoll = null;
     // SSRCs whose next frame must be a keyframe: at the start, and after a lost or undecryptable frame.
     this.awaitingKeyframe = new Set();
     this.keyframeRequests = new Map();
-    this.sequence = crypto.randomInt(0, 2 ** 16);
-    this.packetCount = 0;
-    this.octetCount = 0;
-    this.lastFrame = null;
     this.audioSequence = crypto.randomInt(0, 2 ** 16);
     this.audioPacketCount = 0;
     this.audioOctetCount = 0;
@@ -150,6 +168,7 @@ class MediaConnection extends EventEmitter {
       framesUndecryptable: 0,
       framesSkipped: 0,
       framesHeld: 0,
+      framesUnwanted: 0,
       framesInvalid: 0,
       packetsIgnored: 0,
       audioPacketsSent: 0,
@@ -203,7 +222,10 @@ class MediaConnection extends EventEmitter {
       session_id: this.options.sessionId,
       token: this.options.token,
       video: true,
-      streams: STREAM_LAYERS,
+      // An owner offers its layers; a viewer, like the official client, one screen layer.
+      streams: this.layers.length
+        ? this.layers.map(({ rid, quality }) => ({ type: 'screen', rid, quality }))
+        : STREAM_LAYERS,
       max_dave_protocol_version: this.davey.DAVE_PROTOCOL_VERSION,
     });
   }
@@ -246,6 +268,8 @@ class MediaConnection extends EventEmitter {
         break;
       case VoiceOpcodes.ClientDisconnect:
         this.connectedClients.delete(data.user_id);
+        this.userLayers.delete(data.user_id);
+        this.selected.delete(data.user_id);
         for (const [ssrc, id] of this.videoUsers) if (id === data.user_id) this.forgetVideo(ssrc);
         for (const [ssrc, id] of this.audioUsers) if (id === data.user_id) this.forgetAudio(ssrc);
         break;
@@ -255,6 +279,10 @@ class MediaConnection extends EventEmitter {
         break;
       case VoiceOpcodes.Video:
         this.onVideo(data);
+        break;
+      case VoiceOpcodes.MediaSinkWants:
+        // To an owner: how much each layer is wanted, by SSRC, else `any` (nested objects such as pixelCounts aside).
+        for (const layer of this.layers) layer.wanted = data[layer.ssrc] ?? data.any ?? 100;
         break;
       case VoiceOpcodes.DavePrepareTransition:
         if (this.dave?.prepareTransition(data)) {
@@ -302,9 +330,7 @@ class MediaConnection extends EventEmitter {
       return;
     }
     this.audioSsrc = ssrc;
-    this.layer = streams?.[0] ?? null;
-    this.videoSsrc = this.layer?.ssrc ?? 0;
-    this.rtxSsrc = this.layer?.rtx_ssrc ?? (this.videoSsrc ? this.videoSsrc + 1 : 0);
+    this.assignLayers(streams ?? []);
     this.remote = { ip, port };
     const udp = dgram.createSocket('udp4');
     udp.on('message', message => this.onUdp(message));
@@ -322,6 +348,19 @@ class MediaConnection extends EventEmitter {
         }),
       error => this.fail(error),
     );
+  }
+
+  /**
+   * Takes the SSRCs Ready assigns to the owner's layers, matched by RID, else by order.
+   * @param {Object[]} streams The streams of Ready
+   */
+  assignLayers(streams) {
+    for (const [index, layer] of this.layers.entries()) {
+      const stream = streams.find(entry => entry.rid === layer.rid) ?? streams[index];
+      layer.ssrc = stream?.ssrc ?? 0;
+      layer.rtxSsrc = stream?.rtx_ssrc ?? (layer.ssrc ? layer.ssrc + 1 : 0);
+      layer.type = stream?.type ?? 'video';
+    }
   }
 
   discoverAddress(ssrc) {
@@ -362,26 +401,24 @@ class MediaConnection extends EventEmitter {
       dave.reinit();
     }
     if (this.options.role === 'owner') {
-      // Announce the audio SSRC (as stream audio) and the video layer before sending any media.
+      // Announce the audio SSRC (as stream audio) and the video layers before sending any media.
       this.send(VoiceOpcodes.Speaking, { speaking: SpeakingFlags.Soundshare, delay: 0, ssrc: this.audioSsrc });
-      const { width, height, fps, maxBitrate } = this.options.video;
+      const [main] = this.layers;
       this.send(VoiceOpcodes.Video, {
         audio_ssrc: this.audioSsrc,
-        video_ssrc: this.videoSsrc,
-        rtx_ssrc: this.rtxSsrc,
-        streams: [
-          {
-            type: this.layer?.type ?? 'video',
-            rid: this.layer?.rid ?? '100',
-            ssrc: this.videoSsrc,
-            rtx_ssrc: this.rtxSsrc,
-            active: true,
-            quality: 100,
-            max_bitrate: maxBitrate,
-            max_framerate: fps,
-            max_resolution: { type: 'fixed', width, height },
-          },
-        ],
+        video_ssrc: main.ssrc,
+        rtx_ssrc: main.rtxSsrc,
+        streams: this.layers.map(layer => ({
+          type: layer.type,
+          rid: layer.rid,
+          ssrc: layer.ssrc,
+          rtx_ssrc: layer.rtxSsrc,
+          active: true,
+          quality: layer.quality,
+          max_bitrate: layer.maxBitrate,
+          max_framerate: this.options.video.fps,
+          max_resolution: { type: 'fixed', width: layer.width, height: layer.height },
+        })),
       });
       this.senderReports = setInterval(() => this.sendSenderReport(), SENDER_REPORT_INTERVAL).unref();
     } else {
@@ -403,9 +440,13 @@ class MediaConnection extends EventEmitter {
     const layers = data.streams?.filter(layer => layer.ssrc && layer.active !== false) ?? [];
     // Without an rtx_ssrc on a negotiated video stream, retransmissions use the next SSRC.
     const videos = layers.length
-      ? layers.map(layer => ({ ssrc: layer.ssrc, rtx: layer.rtx_ssrc ?? layer.ssrc + 1 }))
+      ? layers.map(layer => ({
+          ssrc: layer.ssrc,
+          rtx: layer.rtx_ssrc ?? layer.ssrc + 1,
+          quality: layer.quality ?? 100,
+        }))
       : data.video_ssrc
-        ? [{ ssrc: data.video_ssrc, rtx: data.video_ssrc + 1 }]
+        ? [{ ssrc: data.video_ssrc, rtx: data.video_ssrc + 1, quality: 100 }]
         : [];
     const ssrcs = videos.map(video => video.ssrc);
     for (const [ssrc, id] of this.videoUsers) if (id === data.user_id && !ssrcs.includes(ssrc)) this.forgetVideo(ssrc);
@@ -413,6 +454,8 @@ class MediaConnection extends EventEmitter {
       this.videoUsers.set(ssrc, data.user_id);
       this.rtxPrimaries.set(rtx, ssrc);
     }
+    this.userLayers.set(data.user_id, videos);
+    this.select(data.user_id);
     if (data.audio_ssrc) this.addAudio(data.audio_ssrc, data.user_id);
     this.emit('video', { userId: data.user_id, ssrcs });
     if (this.options.role === 'viewer' && this.ready) this.sendWants();
@@ -436,9 +479,39 @@ class MediaConnection extends EventEmitter {
     this.audioBuffers.delete(ssrc);
   }
 
+  /**
+   * Selects the one layer of a user's video a viewer takes: the best at or below the quality asked for, else the
+   * lowest. Frames of the layer it leaves are dropped, so that two sizes are never mixed.
+   * @param {Snowflake} userId The user
+   */
+  select(userId) {
+    const layers = [...(this.userLayers.get(userId) ?? [])].sort((a, b) => b.quality - a.quality);
+    const choice = layers.find(layer => layer.quality <= (this.options.quality ?? 100)) ?? layers.at(-1);
+    const previous = this.selected.get(userId);
+    if (choice) this.selected.set(userId, choice.ssrc);
+    else this.selected.delete(userId);
+    if (previous !== undefined && previous !== choice?.ssrc) {
+      this.jitterBuffers.delete(previous);
+      this.awaitingKeyframe.delete(previous);
+    }
+  }
+
+  /**
+   * Picks which layer of each user's video to take (viewer only).
+   * @param {number} quality The quality wanted, from 1 to 100
+   */
+  setQuality(quality) {
+    this.options.quality = quality;
+    for (const userId of this.userLayers.keys()) this.select(userId);
+    if (this.ready) this.sendWants();
+  }
+
+  // The SFU forwards the layers wanted above 0: the selected one at 100, the user's other layers at 0.
   sendWants() {
     const wants = { any: 100 };
-    for (const ssrc of this.videoUsers.keys()) wants[ssrc] = 100;
+    for (const [userId, layers] of this.userLayers) {
+      for (const { ssrc } of layers) wants[ssrc] = ssrc === this.selected.get(userId) ? 100 : 0;
+    }
     this.send(VoiceOpcodes.MediaSinkWants, wants);
   }
 
@@ -475,19 +548,23 @@ class MediaConnection extends EventEmitter {
     for (const rtcp of parseRtcp(plain)) {
       if (rtcp.type === 205 && rtcp.count === 1) {
         const { mediaSsrc, sequences } = parseGenericNack(rtcp.packet);
-        if (mediaSsrc !== this.videoSsrc) continue;
+        const layer = this.layers.find(entry => entry.ssrc === mediaSsrc);
+        if (!layer) continue;
         this.stats.nacksReceived++;
         this.stats.packetsNacked += sequences.length;
-        for (const sequence of sequences) this.retransmit(sequence);
+        for (const sequence of sequences) this.retransmit(layer, sequence);
       } else if (rtcp.type === 206 && (rtcp.count === 1 || rtcp.count === 4)) {
         // PLI names the video SSRC in its header, FIR in its first entry.
         const offset = rtcp.count === 1 ? 8 : 12;
-        if (rtcp.packet.length < offset + 4 || rtcp.packet.readUInt32BE(offset) !== this.videoSsrc) continue;
+        if (rtcp.packet.length < offset + 4) continue;
+        const layer = this.layers.find(entry => entry.ssrc === rtcp.packet.readUInt32BE(offset));
+        if (!layer) continue;
         this.stats.keyframeRequestsReceived++;
-        this.emit('keyframeRequest');
+        this.emit('keyframeRequest', layer.quality);
       } else if (rtcp.type === 200 || rtcp.type === 201) {
         for (const block of parseReportBlocks(rtcp)) {
-          if (block.ssrc !== this.videoSsrc) continue;
+          // Loss and jitter of the main layer.
+          if (block.ssrc !== this.layers[0]?.ssrc) continue;
           this.stats.fractionLost = block.fractionLost;
           this.stats.jitter = block.jitter;
         }
@@ -496,12 +573,13 @@ class MediaConnection extends EventEmitter {
   }
 
   /**
-   * Resends a recently sent video packet as RTX: on the RTX SSRC and payload type, with the original sequence
-   * number in front of the original payload.
+   * Resends a recently sent video packet as RTX: on the layer's RTX SSRC and the RTX payload type, with the original
+   * sequence number in front of the original payload.
+   * @param {Object} layer The layer it was sent on
    * @param {number} sequence The sequence number to resend
    */
-  retransmit(sequence) {
-    const sent = this.history.get(sequence);
+  retransmit(layer, sequence) {
+    const sent = layer.history.get(sequence);
     if (!sent) {
       this.stats.rtxMissed++;
       return;
@@ -511,12 +589,12 @@ class MediaConnection extends EventEmitter {
     sent.resentAt = now;
     const header = rtpHeader({
       payloadType: this.codec.rtxPayloadType,
-      sequence: this.rtxSequence,
+      sequence: layer.rtxSequence,
       timestamp: sent.timestamp,
-      ssrc: this.rtxSsrc,
+      ssrc: layer.rtxSsrc,
       marker: sent.marker,
     });
-    this.rtxSequence = (this.rtxSequence + 1) & 0xffff;
+    layer.rtxSequence = (layer.rtxSequence + 1) & 0xffff;
     const original = Buffer.alloc(2);
     original.writeUInt16BE(sequence, 0);
     this.sendUdp(this.crypto.encryptRtp(header, Buffer.concat([original, sent.payload])));
@@ -537,6 +615,11 @@ class MediaConnection extends EventEmitter {
     const repairs = this.rtxPrimaries.get(ssrc);
     const primary = repairs ?? ssrc;
     if (!this.videoUsers.has(primary)) return;
+    // A layer the viewer does not take (its packets may still be on the way after a switch).
+    if (this.selected.get(this.videoUsers.get(primary)) !== primary) {
+      this.stats.packetsIgnored++;
+      return;
+    }
     const packet = this.crypto.decryptRtp(message);
     if (!packet) return;
     let { header, payload } = packet;
@@ -689,14 +772,21 @@ class MediaConnection extends EventEmitter {
    * Sends one video frame (owner only).
    * @param {Object} frame The frame: `units` (its NAL units) for H264 and H265, `data` for the other codecs, and
    * `keyframe`
-   * @param {number} timestamp The RTP timestamp, on the 90 kHz video clock
+   * @param {number} timestamp The RTP timestamp, on the 90 kHz video clock: the same on every layer for one picture
+   * @param {number} [index=0] The layer, 0 being the main one
    * @returns {boolean} Whether the frame was sent
    */
-  sendFrame(frame, timestamp) {
-    if (!this.ready || this.closed || this.options.role !== 'owner') return false;
+  sendFrame(frame, timestamp, index = 0) {
+    const layer = this.layers[index];
+    if (!this.ready || this.closed || !layer) return false;
     // Never send video in the clear on an end-to-end encrypted stream: hold it until the group is ready.
     if (this.dave && this.dave.protocolVersion > 0 && !this.dave.ready) {
       this.stats.framesHeld++;
+      return false;
+    }
+    // A layer no viewer wants is not sent; it starts again at a keyframe once it is wanted.
+    if (layer.wanted === 0) {
+      this.stats.framesUnwanted++;
       return false;
     }
     const plain = this.codec.plain(frame);
@@ -705,11 +795,10 @@ class MediaConnection extends EventEmitter {
       wire = this.dave.encrypt(this.davey.MediaType.VIDEO, this.davey.Codec[this.codec.name], plain);
       this.stats.framesEncrypted++;
     }
-    const { width, height } = this.options.video;
     const payloads = this.codec.packetize(wire, frame, {
-      pictureId: this.pictureId,
-      width,
-      height,
+      pictureId: layer.pictureId,
+      width: layer.width,
+      height: layer.height,
       onLayoutFallback: () => this.stats.layoutFallbacks++,
     });
     // Nothing to send: an empty frame, or AV1 that is not a sequence of OBUs.
@@ -717,25 +806,25 @@ class MediaConnection extends EventEmitter {
       this.stats.framesInvalid++;
       return false;
     }
-    this.pictureId = (this.pictureId + 1) & 0x7fff;
-    for (const [index, payload] of payloads.entries()) {
-      const marker = index === payloads.length - 1;
+    layer.pictureId = (layer.pictureId + 1) & 0x7fff;
+    for (const [position, payload] of payloads.entries()) {
+      const marker = position === payloads.length - 1;
       const header = rtpHeader({
         payloadType: this.codec.payloadType,
-        sequence: this.sequence,
+        sequence: layer.sequence,
         timestamp,
-        ssrc: this.videoSsrc,
+        ssrc: layer.ssrc,
         marker,
       });
-      this.history.set(this.sequence, { payload, timestamp, marker, resentAt: -Infinity });
-      if (this.history.size > HISTORY_SIZE) this.history.delete(this.history.keys().next().value);
-      this.sequence = (this.sequence + 1) & 0xffff;
+      layer.history.set(layer.sequence, { payload, timestamp, marker, resentAt: -Infinity });
+      if (layer.history.size > HISTORY_SIZE) layer.history.delete(layer.history.keys().next().value);
+      layer.sequence = (layer.sequence + 1) & 0xffff;
       this.sendUdp(this.crypto.encryptRtp(header, payload));
-      this.packetCount++;
-      this.octetCount += payload.length;
+      layer.packetCount++;
+      layer.octetCount += payload.length;
     }
     this.stats.framesSent++;
-    this.lastFrame = { timestamp, time: Date.now() };
+    layer.lastFrame = { timestamp, time: Date.now() };
     return true;
   }
 
@@ -775,7 +864,7 @@ class MediaConnection extends EventEmitter {
     if (!this.crypto) return;
     const now = Date.now();
     const sources = [
-      [this.videoSsrc, this.lastFrame, VIDEO_CLOCK_RATE, this.packetCount, this.octetCount],
+      ...this.layers.map(layer => [layer.ssrc, layer.lastFrame, VIDEO_CLOCK_RATE, layer.packetCount, layer.octetCount]),
       [this.audioSsrc, this.lastAudio, AUDIO_CLOCK_RATE, this.audioPacketCount, this.audioOctetCount],
     ];
     for (const [ssrc, last, clockRate, packetCount, octetCount] of sources) {
