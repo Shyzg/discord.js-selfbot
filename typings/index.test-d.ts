@@ -1828,6 +1828,8 @@ declare const h264: AsyncIterable<Buffer>;
     expectType<StreamBroadcast>(broadcast.setPaused(true));
     expectType<StreamBroadcast>(broadcast.end());
     broadcast.on('end', reason => expectType<string>(reason));
+    broadcast.on('keyframeRequest', () => {});
+    expectType<number | undefined>(broadcast.stats.rtxSent);
   });
   client.streams.watch(voiceState).then(viewer => {
     viewer.on('frame', frame => {

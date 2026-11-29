@@ -217,7 +217,7 @@ viewer.stop();
 Limits:
 
 - Video is H264, one layer, at a constant frame rate, with no stream audio.
-- Lost packets are not resent. A viewer skips incomplete frames and asks the sender for a keyframe, then starts again from it.
+- Lost packets are asked for (NACK) and resent (RTX) in both directions. A frame still incomplete after 200 ms is skipped, and the viewer asks for a keyframe and starts again from it. A broadcast cannot make its input produce a keyframe on request (it emits `keyframeRequest`), so keep the keyframe interval short.
 
 ### Other bots' slash commands, buttons and select menus
 

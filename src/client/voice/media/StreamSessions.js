@@ -136,6 +136,12 @@ class StreamSession extends EventEmitter {
             this._end(code === 4014 ? 'disconnected' : `closed_${code}`);
         });
         if (this.role === 'viewer') connection.on('frame', frame => this.emit('frame', frame));
+        /**
+         * Emitted when a viewer asks for a keyframe (RTCP PLI or FIR). The library cannot make the input's encoder
+         * produce one; keep the keyframe interval short (ffmpeg `-g` equal to the frame rate).
+         * @event StreamBroadcast#keyframeRequest
+         */
+        if (this.role === 'owner') connection.on('keyframeRequest', () => this.emit('keyframeRequest'));
         resolve(this);
       };
       const onClose = code => {

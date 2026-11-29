@@ -177,73 +177,25 @@ function packetize(units, maxPayload = MAX_PAYLOAD) {
 }
 
 /**
- * Rebuilds frames from H264 RTP payloads (single NAL units, STAP-A and FU-A). Packets of a frame may arrive in any
- * order; a frame is complete once every sequence number from the end of the previous frame to its marker packet has
- * arrived, and it is dropped when the next frame starts first.
+ * Whether an H264 RTP payload can start a frame: a single NAL unit, an aggregation, or a unit's first fragment.
+ * @param {Buffer} payload The payload
+ * @returns {boolean}
  * @private
  */
-class H264Depacketizer {
-  constructor() {
-    this.timestamp = null;
-    this.packets = new Map();
-    this.markerSequence = null;
-    // The marker sequence of the last frame rebuilt, so a missing first packet is noticed.
-    this.lastEnd = null;
-    this.framesLost = 0;
-  }
-
-  /**
-   * Adds a packet.
-   * @param {{ sequence: number, timestamp: number, marker: boolean }} header The RTP header
-   * @param {Buffer} payload The payload
-   * @returns {?Buffer} The frame this packet completed, as Annex-B with 4-byte start codes
-   */
-  push(header, payload) {
-    if (this.timestamp !== null && header.timestamp !== this.timestamp) {
-      // The next frame started before this one was complete.
-      this.framesLost++;
-      this.lastEnd = null;
-      this.reset();
-    }
-    this.timestamp = header.timestamp;
-    this.packets.set(header.sequence, payload);
-    if (header.marker) this.markerSequence = header.sequence;
-    if (this.markerSequence === null) return null;
-    const frame = this.assemble();
-    if (!frame) return null;
-    this.lastEnd = this.markerSequence;
-    this.reset();
-    return frame;
-  }
-
-  reset() {
-    this.timestamp = null;
-    this.packets.clear();
-    this.markerSequence = null;
-  }
-
-  assemble() {
-    const end = this.markerSequence;
-    let first = end;
-    if (this.lastEnd === null) {
-      for (const sequence of this.packets.keys())
-        if (((end - sequence) & 0xffff) > ((end - first) & 0xffff)) first = sequence;
-    } else {
-      first = (this.lastEnd + 1) & 0xffff;
-    }
-    const count = ((end - first) & 0xffff) + 1;
-    if (count !== this.packets.size) return null;
-    const payloads = [];
-    for (let offset = 0; offset < count; offset++) {
-      const payload = this.packets.get((first + offset) & 0xffff);
-      if (!payload) return null;
-      payloads.push(payload);
-    }
-    return assemble(payloads);
-  }
+function isFrameStart(payload) {
+  if (!payload.length) return false;
+  const type = payload[0] & 0x1f;
+  if (type === NalType.FuA) return payload.length > 1 && (payload[1] & 0x80) !== 0;
+  return type >= 1 && type <= NalType.StapA;
 }
 
-function assemble(payloads) {
+/**
+ * Rebuilds a frame from its H264 RTP payloads, in order (single NAL units, STAP-A and FU-A).
+ * @param {Buffer[]} payloads The payloads of one frame
+ * @returns {?Buffer} The frame as Annex-B with 4-byte start codes, or `null` if a fragment is missing
+ * @private
+ */
+function depacketize(payloads) {
   const parts = [];
   let fragment = null;
   for (const payload of payloads) {
@@ -277,9 +229,10 @@ function assemble(payloads) {
 
 module.exports = {
   AccessUnitReader,
-  H264Depacketizer,
   MAX_PAYLOAD,
   NalType,
+  depacketize,
+  isFrameStart,
   nalType,
   packetize,
   splitAnnexB,
