@@ -1,3 +1,4 @@
+import type { Readable } from 'node:stream';
 import { ReadonlyCollection } from '@discordjs/collection';
 import {
   APIActionRowComponent,
@@ -178,8 +179,10 @@ import {
   Status,
   StickerPack,
   StreamBroadcast,
+  StreamInputFrame,
   StreamKeyData,
   StreamManager,
+  StreamVideoCodec,
   StreamViewer,
   StringSelectMenuBuilder,
   StringSelectMenuComponent,
@@ -1823,8 +1826,16 @@ declare const h264: AsyncIterable<Buffer>;
   // @ts-expect-error a stream needs a voice channel, not a text channel
   client.streams.goLive(textChannel);
 
+  expectType<Promise<StreamBroadcast>>(client.streams.goLive(voiceChannel, { codec: 'AV1' }));
+  // @ts-expect-error streams have no such codec
+  client.streams.goLive(voiceChannel, { codec: 'MPEG2' });
+  expectType<Promise<StreamViewer>>(client.streams.watch(voiceState, { codecs: ['VP9', 'H264'] }));
   client.streams.goLive(voiceChannel).then(broadcast => {
     expectType<Promise<void>>(broadcast.play(h264));
+    expectType<Promise<void>>(
+      broadcast.play([{ data: Buffer.alloc(0), time: 0 }] as unknown as AsyncIterable<StreamInputFrame>),
+    );
+    broadcast.on('codecChange', codec => expectType<string>(codec));
     expectType<StreamBroadcast>(broadcast.setPaused(true));
     expectType<StreamBroadcast>(broadcast.end());
     broadcast.on('end', reason => expectType<string>(reason));
@@ -1834,8 +1845,10 @@ declare const h264: AsyncIterable<Buffer>;
   client.streams.watch(voiceState).then(viewer => {
     viewer.on('frame', frame => {
       expectType<Buffer>(frame.frame);
+      expectType<StreamVideoCodec>(frame.codec);
       expectType<boolean>(frame.keyframe);
     });
+    expectType<Readable>(viewer.createVideoStream());
     expectType<StreamViewer>(viewer.stop());
     expectType<string | null>(viewer.voicePrivacyCode);
   });

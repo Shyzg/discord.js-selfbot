@@ -56,6 +56,7 @@
  * @property {'StreamCodecUnsupported'} StreamCodecUnsupported
  * @property {'StreamAlreadyPlaying'} StreamAlreadyPlaying
  * @property {'StreamEnded'} StreamEnded
+ * @property {'StreamInputInvalid'} StreamInputInvalid
 
  * @property {'BanResolveId'} BanResolveId
  * @property {'FetchBanResolveId'} FetchBanResolveId
@@ -169,6 +170,7 @@ const keys = [
   'StreamCodecUnsupported',
   'StreamAlreadyPlaying',
   'StreamEnded',
+  'StreamInputInvalid',
 
   'BanResolveId',
   'FetchBanResolveId',

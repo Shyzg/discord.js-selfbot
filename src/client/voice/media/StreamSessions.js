@@ -1,9 +1,13 @@
 'use strict';
 
+const { Buffer } = require('node:buffer');
 const EventEmitter = require('node:events');
+const { Readable } = require('node:stream');
 const { clearTimeout, setTimeout } = require('node:timers');
 const { setTimeout: sleep } = require('node:timers/promises');
-const { AccessUnitReader } = require('./H264');
+const { VideoCodecs } = require('./Codecs');
+const { AccessUnitReader, readAccessUnit } = require('./H264');
+const { FourCC, IvfReader, ivfFrame, ivfHeader } = require('./Ivf');
 const { VIDEO_CLOCK_RATE } = require('./MediaConnection');
 const { DiscordjsError, ErrorCodes } = require('../../../errors');
 const Events = require('../../../util/Events');
@@ -18,7 +22,7 @@ const StreamOpcodes = { Delete: 19, SetPaused: 22 };
  * @abstract
  */
 class StreamSession extends EventEmitter {
-  constructor(manager, { key, guild, channelId, rtcServerId, sessionId, davey, role, video = null }) {
+  constructor(manager, { key, guild, channelId, rtcServerId, sessionId, davey, role, video = null, codecs = null }) {
     super();
 
     /**
@@ -56,6 +60,7 @@ class StreamSession extends EventEmitter {
     this.davey = davey;
     this.role = role;
     this.video = video;
+    this.codecs = codecs;
     this.connection = null;
     this.server = null;
   }
@@ -110,6 +115,7 @@ class StreamSession extends EventEmitter {
       daveGroupId: (BigInt(this.rtcServerId) - 1n).toString(),
       role: this.role,
       video: this.video,
+      codecs: this.codecs,
       davey: this.davey,
     });
     this.connection = connection;
@@ -126,9 +132,9 @@ class StreamSession extends EventEmitter {
       }, CONNECT_TIMEOUT).unref();
       const onReady = description => {
         cleanup();
-        if (this.role === 'owner' && description.videoCodec && description.videoCodec !== 'H264') {
+        if (this.role === 'owner' && description.videoCodec && description.videoCodec !== this.video.codec) {
           connection.destroy();
-          reject(new DiscordjsError(ErrorCodes.StreamCodecUnsupported, description.videoCodec));
+          reject(new DiscordjsError(ErrorCodes.StreamCodecUnsupported, description.videoCodec, this.video.codec));
           return;
         }
         connection.on('close', code => {
@@ -142,6 +148,13 @@ class StreamSession extends EventEmitter {
          * @event StreamBroadcast#keyframeRequest
          */
         if (this.role === 'owner') connection.on('keyframeRequest', () => this.emit('keyframeRequest'));
+        /**
+         * Emitted when the stream server asks for video in another codec, which the input cannot switch to. To
+         * follow, end the broadcast and go live again with that codec.
+         * @event StreamBroadcast#codecChange
+         * @param {string} codec The codec asked for
+         */
+        if (this.role === 'owner') connection.on('codecChange', codec => this.emit('codecChange', codec));
         resolve(this);
       };
       const onClose = code => {
@@ -230,10 +243,13 @@ class StreamBroadcast extends StreamSession {
   }
 
   /**
-   * Streams H264 video until the input ends. The input is an H264 Annex-B byte stream at a constant frame rate equal
-   * to the `fps` given to {@link StreamManager#goLive}, without B-frames, such as the output of
-   * `ffmpeg -c:v libx264 -tune zerolatency -bf 0 -bsf:v h264_mp4toannexb -f h264 -`.
-   * @param {ReadableStream|AsyncIterable<Buffer>} input The video
+   * Streams video until the input ends, in the codec given to {@link StreamManager#goLive}. The input is one of:
+   * - for H264 and H265, an Annex-B byte stream at the constant frame rate `fps`, without B-frames, such as the output
+   * of `ffmpeg -c:v libx264 -tune zerolatency -bf 0 -f h264 -` (or `-c:v libx265 ... -f hevc -`)
+   * - for VP8, VP9 and AV1, an IVF stream (`ffmpeg -f ivf -`), paced by the time of each frame, so the frame rate may
+   * vary
+   * - for any codec, {@link StreamInputFrame}s, each sent at its own time
+   * @param {ReadableStream|AsyncIterable<Buffer|StreamInputFrame>} input The video
    * @returns {Promise<void>}
    */
   async play(input) {
@@ -242,12 +258,13 @@ class StreamBroadcast extends StreamSession {
     this.playing = true;
     // A new input is a new encoder session: start it at a keyframe.
     this.awaitKeyframe = true;
-    const reader = new AccessUnitReader();
-    const pacing = { start: Date.now(), index: 0 };
+    const codec = VideoCodecs[this.video.codec];
+    const reader = codec.input === 'annexb' ? new AccessUnitReader(codec.name) : new IvfReader(codec.name);
+    const pacing = { start: Date.now(), base: this.timestamp, origin: null, elapsed: 0, index: 0 };
     try {
       for await (const chunk of input) {
         if (this.ended) break;
-        await this._sendFrames(reader.push(chunk), pacing);
+        await this._sendFrames(this._read(codec, reader, chunk), pacing);
       }
       if (!this.ended) await this._sendFrames(reader.end(), pacing);
     } finally {
@@ -255,20 +272,41 @@ class StreamBroadcast extends StreamSession {
     }
   }
 
+  _read(codec, reader, chunk) {
+    if (chunk instanceof Uint8Array) {
+      const frames = reader.push(chunk);
+      return codec.input === 'annexb'
+        ? frames
+        : frames.map(read => ({ ...read, keyframe: codec.readKeyframe(read.data) }));
+    }
+    if (!(chunk?.data instanceof Uint8Array) || !Number.isFinite(chunk.time)) {
+      throw new DiscordjsError(ErrorCodes.StreamInputInvalid, 'a Buffer or a { data, time } frame');
+    }
+    const data = Buffer.from(chunk.data.buffer, chunk.data.byteOffset, chunk.data.byteLength);
+    const frame =
+      codec.input === 'annexb' ? readAccessUnit(data, codec.name) : { data, keyframe: codec.readKeyframe(data) };
+    return [{ ...frame, time: chunk.time }];
+  }
+
   async _sendFrames(frames, pacing) {
     const { fps } = this.video;
     for (const frame of frames) {
       if (this.ended) return;
-      const wait = pacing.start + (pacing.index * 1000) / fps - Date.now();
-      // biome-ignore lint/performance/noAwaitInLoops: frames go out one at a time, at the frame rate
-      if (wait > 0) await sleep(wait);
+      // Annex-B frames come at the frame rate; IVF and timed frames carry their own time.
+      const time = frame.time ?? (pacing.index * 1000) / fps;
       pacing.index++;
-      const timestamp = this.timestamp;
-      this.timestamp = (this.timestamp + Math.round(VIDEO_CLOCK_RATE / fps)) >>> 0;
+      pacing.origin ??= time;
+      pacing.elapsed = Math.max(pacing.elapsed, time - pacing.origin);
+      const wait = pacing.start + pacing.elapsed - Date.now();
+      // biome-ignore lint/performance/noAwaitInLoops: frames go out one at a time, each at its time
+      if (wait > 0) await sleep(wait);
+      const timestamp = (pacing.base + Math.round((pacing.elapsed * VIDEO_CLOCK_RATE) / 1000)) >>> 0;
+      // The next input starts one frame after this one.
+      this.timestamp = (timestamp + Math.round(VIDEO_CLOCK_RATE / fps)) >>> 0;
       // Viewers need a keyframe to start decoding: skip frames until one comes (at the start and after a pause).
       if (this.paused || (this.awaitKeyframe && !frame.keyframe)) continue;
       // A frame that could not go out means viewers need the next keyframe.
-      this.awaitKeyframe = !this.connection?.sendFrame(frame.units, timestamp);
+      this.awaitKeyframe = !this.connection?.sendFrame(frame, timestamp);
     }
   }
 
@@ -310,12 +348,63 @@ class StreamBroadcast extends StreamSession {
 
 /**
  * A Go Live stream you are watching (user accounts only). Created by {@link StreamManager#watch}. Each frame arrives
- * end-to-end decrypted, as H264 Annex-B, ready to write to a decoder such as `ffmpeg -f h264 -i -`.
+ * end-to-end decrypted, in the codec the stream uses: H264 and H265 as Annex-B, AV1 as a temporal unit, VP8 and VP9
+ * as they were encoded. {@link StreamViewer#createVideoStream} puts them in a format a decoder reads.
  * @extends {StreamSession}
  */
 class StreamViewer extends StreamSession {
   constructor(manager, options) {
     super(manager, { ...options, role: 'viewer' });
+  }
+
+  /**
+   * Creates a readable stream of the video, ready for a decoder: H264 and H265 as Annex-B (`ffmpeg -f h264 -i -` or
+   * `-f hevc`), VP8, VP9 and AV1 as IVF (`ffmpeg -f ivf -i -`). It ends with the session, or when the stream switches
+   * to another codec.
+   * @returns {Readable}
+   * @example
+   * const viewer = await client.streams.watch(member.voice);
+   * viewer.createVideoStream().pipe(fs.createWriteStream('stream.ivf'));
+   */
+  createVideoStream() {
+    const output = new Readable({ read() {} });
+    let codec = null;
+    let last = null;
+    let pts = 0;
+    const onFrame = ({ codec: name, frame, timestamp }) => {
+      if (codec && name !== codec) {
+        finish();
+        return;
+      }
+      if (!codec) {
+        codec = name;
+        if (FourCC[codec]) output.push(ivfHeader(codec));
+      }
+      if (!FourCC[codec]) {
+        output.push(frame);
+        return;
+      }
+      // IVF times are 90 kHz ticks from the first frame; RTP timestamps wrap around.
+      if (last !== null) pts += Math.max(0, (timestamp - last) | 0);
+      last = timestamp;
+      output.push(ivfFrame(frame, pts));
+    };
+    const detach = () => {
+      this.off('frame', onFrame);
+      this.off('end', finish);
+    };
+    const finish = () => {
+      detach();
+      if (!output.destroyed) output.push(null);
+    };
+    if (this.ended) {
+      output.push(null);
+      return output;
+    }
+    this.on('frame', onFrame);
+    this.once('end', finish);
+    output.once('close', detach);
+    return output;
   }
 
   /**
@@ -338,9 +427,18 @@ class StreamViewer extends StreamSession {
  * A decrypted video frame.
  * @typedef {Object} StreamFrame
  * @property {Snowflake} userId The user who sent it
- * @property {Buffer} frame The frame, as H264 Annex-B
- * @property {boolean} keyframe Whether it is a keyframe (an IDR)
+ * @property {string} codec Its codec: `H264`, `H265`, `VP8`, `VP9` or `AV1`
+ * @property {Buffer} frame The frame: an access unit as Annex-B for H264 and H265, a temporal unit for AV1
+ * @property {boolean} keyframe Whether a decoder can start at it
  * @property {number} timestamp Its RTP timestamp, on the 90 kHz video clock
+ */
+
+/**
+ * One frame of video to play, for inputs that are not a byte stream.
+ * @typedef {Object} StreamInputFrame
+ * @property {Buffer|Uint8Array} data The frame: an access unit as Annex-B for H264 and H265, a temporal unit (or
+ * frame) for AV1, the frame itself for VP8 and VP9
+ * @property {number} time When it is shown, in milliseconds; only the time between frames counts
  */
 
 module.exports = { StreamBroadcast, StreamSession, StreamViewer };

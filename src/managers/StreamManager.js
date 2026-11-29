@@ -4,6 +4,7 @@ const { Collection } = require('@discordjs/collection');
 const { ChannelType, PermissionFlagsBits } = require('discord-api-types/v10');
 const { clearTimeout, setTimeout } = require('node:timers');
 const BaseManager = require('./BaseManager');
+const { DEFAULT_VIEWER_CODECS, VideoCodecs } = require('../client/voice/media/Codecs');
 const { loadDavey } = require('../client/voice/media/Dave');
 const { MediaConnection } = require('../client/voice/media/MediaConnection');
 const { StreamBroadcast, StreamViewer } = require('../client/voice/media/StreamSessions');
@@ -53,8 +54,10 @@ class StreamManager extends BaseManager {
    * @typedef {Object} GoLiveOptions
    * @property {number} [width=1280] The width of the video
    * @property {number} [height=720] The height of the video
-   * @property {number} [fps=30] The frame rate of the video, which the input must keep
+   * @property {number} [fps=30] The frame rate of the video: the one an H264 or H265 input must keep, and the highest
+   * for the other codecs, whose input sets its own pace
    * @property {number} [maxBitrate=2500000] The highest bitrate of the video, in bits per second
+   * @property {string} [codec='H264'] The codec of the input: `H264`, `H265`, `VP8`, `VP9` or `AV1`
    * @property {?string} [preferredRegion=null] The voice region to prefer for the stream
    */
 
@@ -71,7 +74,17 @@ class StreamManager extends BaseManager {
    * await broadcast.play(ffmpeg.stdout);
    * broadcast.end();
    */
-  async goLive(channel, { width = 1280, height = 720, fps = 30, maxBitrate = 2_500_000, preferredRegion = null } = {}) {
+  async goLive(
+    channel,
+    { width = 1280, height = 720, fps = 30, maxBitrate = 2_500_000, codec = 'H264', preferredRegion = null } = {},
+  ) {
+    if (!Object.hasOwn(VideoCodecs, codec)) {
+      throw new DiscordjsTypeError(
+        ErrorCodes.InvalidType,
+        'codec',
+        'video codec streams support (H264, H265, VP8, VP9 or AV1)',
+      );
+    }
     const target = this._voiceConnection(channel);
     if (target.type === 'guild') {
       const permissions = target.channel.permissionsFor(this.client.user);
@@ -103,23 +116,37 @@ class StreamManager extends BaseManager {
         rtcServerId: created.rtc_server_id,
         sessionId: target.sessionId,
         davey,
-        video: { width, height, fps, maxBitrate },
+        video: { width, height, fps, maxBitrate, codec },
       }),
       server,
     );
   }
 
   /**
+   * Options for watching a stream.
+   * @typedef {Object} WatchOptions
+   * @property {string[]} [codecs=['H264', 'VP8', 'VP9', 'H265', 'AV1']] The video codecs to accept, most wanted first
+   */
+
+  /**
    * Watches another user's Go Live stream in a guild voice channel, or in a DM or group DM call, the client user is
    * connected to. Its frames arrive as `frame` events on the returned viewer.
    * @param {GoLiveStream|VoiceState|CallVoiceState|string} stream The stream, the streaming user's voice state, or the
    * stream key
+   * @param {WatchOptions} [options={}] The watch options
    * @returns {Promise<StreamViewer>}
    * @example
    * const viewer = await client.streams.watch(member.voice);
-   * viewer.on('frame', ({ frame }) => ffplay.stdin.write(frame));
+   * viewer.createVideoStream().pipe(ffplay.stdin);
    */
-  async watch(stream) {
+  async watch(stream, { codecs = DEFAULT_VIEWER_CODECS } = {}) {
+    if (!Array.isArray(codecs) || !codecs.length || codecs.some(name => !Object.hasOwn(VideoCodecs, name))) {
+      throw new DiscordjsTypeError(
+        ErrorCodes.InvalidType,
+        'codecs',
+        'list of video codecs streams support (H264, H265, VP8, VP9 or AV1)',
+      );
+    }
     const key = this._resolveKey(stream);
     const parts = GoLiveStream.parseKey(key);
     if (parts.type === 'test') throw new DiscordjsError(ErrorCodes.StreamTypeUnsupported, parts.type);
@@ -138,6 +165,7 @@ class StreamManager extends BaseManager {
         rtcServerId: created.rtc_server_id,
         sessionId: target.sessionId,
         davey,
+        codecs: [...new Set(codecs)],
       }),
       server,
     );

@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { Stream } from 'node:stream';
+import { Readable, Stream } from 'node:stream';
 import {
   AnyComponentBuilder,
   ApplicationCommandOptionAllowedChannelTypes,
@@ -3208,6 +3208,7 @@ export enum DiscordjsErrorCodes {
   StreamCodecUnsupported = 'StreamCodecUnsupported',
   StreamAlreadyPlaying = 'StreamAlreadyPlaying',
   StreamEnded = 'StreamEnded',
+  StreamInputInvalid = 'StreamInputInvalid',
 
   BanResolveId = 'BanResolveId',
   FetchBanResolveId = 'FetchBanResolveId',
@@ -3827,19 +3828,32 @@ export class GoLiveStream extends Base {
   public static formatKey(data: Omit<StreamKeyData, 'guildId' | 'channelId'> & Partial<StreamKeyData>): string;
 }
 
+export type StreamVideoCodec = 'H264' | 'H265' | 'VP8' | 'VP9' | 'AV1';
+
 export interface GoLiveOptions {
   width?: number;
   height?: number;
   fps?: number;
   maxBitrate?: number;
+  codec?: StreamVideoCodec;
   preferredRegion?: string | null;
+}
+
+export interface WatchOptions {
+  codecs?: readonly StreamVideoCodec[];
 }
 
 export interface StreamFrame {
   userId: Snowflake;
+  codec: StreamVideoCodec;
   frame: Buffer;
   keyframe: boolean;
   timestamp: number;
+}
+
+export interface StreamInputFrame {
+  data: Buffer | Uint8Array;
+  time: number;
 }
 
 export interface StreamMediaStats {
@@ -3887,19 +3901,22 @@ export abstract class StreamSession extends EventEmitter {
 export class StreamBroadcast extends StreamSession {
   public paused: boolean;
   public playing: boolean;
-  public play(input: NodeJS.ReadableStream | AsyncIterable<Buffer | Uint8Array>): Promise<void>;
+  public play(input: NodeJS.ReadableStream | AsyncIterable<Buffer | Uint8Array | StreamInputFrame>): Promise<void>;
   public setPaused(paused?: boolean): this;
   public setPreview(image: BufferResolvable | Base64Resolvable): Promise<this>;
   public end(): this;
   public on(event: 'keyframeRequest', listener: () => void): this;
+  public on(event: 'codecChange', listener: (codec: string) => void): this;
   public on(event: 'end', listener: (reason: string) => void): this;
   public on(event: string | symbol, listener: (...args: any[]) => void): this;
   public once(event: 'keyframeRequest', listener: () => void): this;
+  public once(event: 'codecChange', listener: (codec: string) => void): this;
   public once(event: 'end', listener: (reason: string) => void): this;
   public once(event: string | symbol, listener: (...args: any[]) => void): this;
 }
 
 export class StreamViewer extends StreamSession {
+  public createVideoStream(): Readable;
   public stop(): this;
   public on(event: 'frame', listener: (frame: StreamFrame) => void): this;
   public on(event: 'end', listener: (reason: string) => void): this;
@@ -3918,7 +3935,7 @@ export class StreamManager extends BaseManager {
     channel: GuildVoiceChannelResolvable | DMChannel | PartialGroupDMChannel,
     options?: GoLiveOptions,
   ): Promise<StreamBroadcast>;
-  public watch(stream: StreamResolvable): Promise<StreamViewer>;
+  public watch(stream: StreamResolvable, options?: WatchOptions): Promise<StreamViewer>;
   public fetchPreview(stream: StreamResolvable): Promise<string>;
 }
 
