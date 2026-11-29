@@ -3853,6 +3853,19 @@ export interface StreamMediaStats {
   framesSkipped?: number;
   framesHeld?: number;
   keyframeRequests?: number;
+  nacksSent?: number;
+  packetsRequested?: number;
+  rtxReceived?: number;
+  rtxRecovered?: number;
+  rtxPadding?: number;
+  packetsLate?: number;
+  nacksReceived?: number;
+  packetsNacked?: number;
+  rtxSent?: number;
+  rtxMissed?: number;
+  keyframeRequestsReceived?: number;
+  fractionLost?: number;
+  jitter?: number;
 }
 
 export abstract class StreamSession extends EventEmitter {
@@ -3878,6 +3891,12 @@ export class StreamBroadcast extends StreamSession {
   public setPaused(paused?: boolean): this;
   public setPreview(image: BufferResolvable | Base64Resolvable): Promise<this>;
   public end(): this;
+  public on(event: 'keyframeRequest', listener: () => void): this;
+  public on(event: 'end', listener: (reason: string) => void): this;
+  public on(event: string | symbol, listener: (...args: any[]) => void): this;
+  public once(event: 'keyframeRequest', listener: () => void): this;
+  public once(event: 'end', listener: (reason: string) => void): this;
+  public once(event: string | symbol, listener: (...args: any[]) => void): this;
 }
 
 export class StreamViewer extends StreamSession {

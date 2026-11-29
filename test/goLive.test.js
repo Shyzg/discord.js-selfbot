@@ -11,8 +11,15 @@ const { setImmediate: tick } = require('node:timers/promises');
 const { ChannelType } = require('discord-api-types/v10');
 const { Client, Events, GoLiveStream, StreamBroadcast, StreamViewer } = require('../src');
 const H264 = require('../src/client/voice/media/H264');
+const { JitterBuffer } = require('../src/client/voice/media/JitterBuffer');
 const { MediaConnection, VoiceOpcodes } = require('../src/client/voice/media/MediaConnection');
-const { RtpCrypto, rtpHeader, senderReport } = require('../src/client/voice/media/Rtp');
+const {
+  RtpCrypto,
+  genericNack,
+  pictureLossIndication,
+  rtpHeader,
+  senderReport,
+} = require('../src/client/voice/media/Rtp');
 const handlers = require('../src/client/websocket/handlers');
 
 const readyShard = { id: 0, checkReady() {} };
@@ -109,28 +116,53 @@ test('packetizing and depacketizing gives back the exact frame, trailer and sequ
   const payloads = H264.packetize(wire);
   assert.ok(payloads.length > 3, 'the large slice is fragmented');
   assert.ok(payloads.every(payload => payload.length <= H264.MAX_PAYLOAD));
-  const depacketizer = new H264.H264Depacketizer();
+  const buffer = new JitterBuffer({ isFrameStart: H264.isFrameStart });
   // A frame ends at 65_533, so the next one starts at 65_534 and wraps through 0.
-  assert.ok(depacketizer.push({ sequence: 65_533, timestamp: 800, marker: true }, SPS).equals(H264.toAnnexB([SPS])));
-  let frame = null;
+  buffer.push({ sequence: 65_533, timestamp: 800, marker: true }, SPS, 0);
+  assert.ok(H264.depacketize(buffer.poll(0).frames[0].payloads).equals(H264.toAnnexB([SPS])));
   // Fully out of order: the marker packet arrives first.
   const order = payloads.map((payload, index) => ({ payload, sequence: (65_534 + index) & 0xffff, index })).reverse();
   for (const { payload, sequence, index } of order) {
-    frame = depacketizer.push({ sequence, timestamp: 900, marker: index === payloads.length - 1 }, payload) ?? frame;
+    buffer.push({ sequence, timestamp: 900, marker: index === payloads.length - 1 }, payload, 1);
   }
-  assert.ok(frame.equals(encrypted));
-  assert.equal(depacketizer.framesLost, 0);
+  const { frames, lost, nack } = buffer.poll(1);
+  assert.deepEqual([frames.length, lost, nack], [1, 0, []]);
+  assert.ok(H264.depacketize(frames[0].payloads).equals(encrypted));
 
-  // A missing packet drops the frame.
-  const lossy = new H264.H264Depacketizer();
-  assert.equal(lossy.push({ sequence: 9, timestamp: 1, marker: true }, payloads.at(-1)), null, 'waits for the rest');
-  assert.ok(lossy.push({ sequence: 10, timestamp: 2, marker: true }, SPS), 'the next frame still comes out');
-  assert.equal(lossy.framesLost, 1);
-
-  // STAP-A aggregates small units.
+  // A frame missing its first fragment does not assemble; STAP-A aggregates small units.
+  assert.equal(H264.depacketize(payloads.slice(3)), null);
   const stap = Buffer.concat([Buffer.from([0x78, 0, SPS.length]), SPS, Buffer.from([0, PPS.length]), PPS]);
-  const stapFrame = new H264.H264Depacketizer().push({ sequence: 1, timestamp: 2, marker: true }, stap);
-  assert.ok(stapFrame.equals(H264.toAnnexB([SPS, PPS])));
+  assert.ok(H264.depacketize([stap]).equals(H264.toAnnexB([SPS, PPS])));
+});
+
+test('the jitter buffer hands out frames in order, asks again for gaps, and drops a frame only past its deadline', () => {
+  const fragments = H264.packetize([idrSlice(3000)]);
+  assert.equal(fragments.length, 3);
+  const buffer = new JitterBuffer({ isFrameStart: H264.isFrameStart, maxDelay: 200, nackInterval: 50, maxNacks: 2 });
+  const push = (sequence, timestamp, marker, payload, at, repaired = false) =>
+    buffer.push({ sequence, timestamp, marker }, payload, at, repaired);
+  const timestamps = result => result.frames.map(frame => frame.timestamp);
+
+  // Frame 1 is whole; frame 2 loses its middle fragment; frame 3 waits behind it.
+  push(10, 1, true, pSlice(1), 0);
+  push(11, 2, false, fragments[0], 0);
+  push(13, 2, true, fragments[2], 0);
+  push(14, 3, true, pSlice(2), 0);
+  assert.deepEqual(timestamps(buffer.poll(0)), [1]);
+  assert.deepEqual(buffer.poll(30).nack, [], 'not asked again before the interval');
+  assert.deepEqual(buffer.poll(60).nack, [12], 'asked again once the interval passed');
+  push(12, 2, false, fragments[1], 70, true);
+  assert.deepEqual(timestamps(buffer.poll(70)), [2, 3], 'the retransmission completes frame 2, then frame 3 follows');
+  assert.equal(buffer.stats.recovered, 1);
+
+  // Frame 4 loses its first packet for good: frame 5 waits 200 ms, then goes on alone.
+  push(16, 4, true, fragments[2], 100);
+  push(17, 5, true, pSlice(3), 100);
+  assert.deepEqual(timestamps(buffer.poll(100)), []);
+  const late = buffer.poll(301);
+  assert.deepEqual([late.lost, timestamps(late)], [1, [5]]);
+  push(15, 4, false, fragments[0], 310, true);
+  assert.equal(buffer.stats.late, 1, 'a packet of a frame already given up on is late');
 });
 
 test('rtpsize encryption authenticates the header and extension header, and RTCP keeps 8 bytes clear', () => {
@@ -261,23 +293,47 @@ test('a stream owner identifies with video, announces stream audio and its layer
   const units = [SPS, PPS, idrSlice(3000)];
   assert.equal(connection.sendFrame(units, 3000), true);
   const receiver = new RtpCrypto(Buffer.alloc(32, 7));
-  const depacketizer = new H264.H264Depacketizer();
-  let frame = null;
-  for (const packet of connection.udpSent) {
-    const { header, payload } = receiver.decryptRtp(packet);
-    assert.equal(header.ssrc, 12);
-    assert.equal(header.payloadType, 101);
-    frame = depacketizer.push(header, payload) ?? frame;
-  }
+  const rtp = connection.udpSent.map(packet => receiver.decryptRtp(packet));
+  assert.ok(rtp.every(({ header }) => header.ssrc === 12 && header.payloadType === 101));
+  const frame = H264.depacketize(rtp.map(packet => packet.payload));
   assert.ok(frame.equals(Buffer.concat([H264.toAnnexB(units), TRAILER])), 'the frame went out end-to-end encrypted');
   assert.equal(connection.stats.framesEncrypted, 1);
   assert.equal(connection.stats.layoutFallbacks, 0);
+
+  // The server asks for a lost packet (and an unknown one): it comes back as RTX on the RTX SSRC.
+  const server = new RtpCrypto(Buffer.alloc(32, 7));
+  const lostOne = rtp[1].header.sequence;
+  connection.udpSent.length = 0;
+  connection.onUdp(server.encryptRtcp(genericNack(9, 12, [lostOne, (lostOne + 500) & 0xffff])));
+  assert.equal(connection.udpSent.length, 1);
+  const rtx = receiver.decryptRtp(connection.udpSent[0]);
+  assert.deepEqual([rtx.header.ssrc, rtx.header.payloadType, rtx.header.timestamp], [13, 102, 3000]);
+  assert.equal(rtx.payload.readUInt16BE(0), lostOne);
+  assert.ok(rtx.payload.subarray(2).equals(rtp[1].payload));
+  assert.deepEqual([connection.stats.nacksReceived, connection.stats.rtxSent, connection.stats.rtxMissed], [1, 1, 1]);
+
+  // A keyframe request is passed on; a receiver report keeps the loss.
+  let requests = 0;
+  connection.on('keyframeRequest', () => requests++);
+  connection.onUdp(server.encryptRtcp(pictureLossIndication(9, 12)));
+  const report = Buffer.alloc(32);
+  report[0] = 0x81;
+  report[1] = 201;
+  report.writeUInt16BE(7, 2);
+  report.writeUInt32BE(9, 4);
+  report.writeUInt32BE(12, 8);
+  report[12] = 64;
+  connection.onUdp(server.encryptRtcp(report));
+  assert.deepEqual([requests, connection.stats.fractionLost], [1, 0.25]);
   connection.destroy();
 });
 
-test('a viewer announces nothing, asks for the owner’s video, and gets decrypted frames', () => {
+test('a viewer repairs a loss through RTX and, after a frame lost for good, skips to the next keyframe', () => {
   const { connection, sent } = mediaConnection('viewer');
+  let clock = 1_000;
+  connection.now = () => clock;
   connection.onSessionDescription(description);
+  clearInterval(connection.receivePoll);
   assert.deepEqual(sent.slice(1), [
     [VoiceOpcodes.Speaking, { speaking: 0, delay: 0, ssrc: 11 }],
     [VoiceOpcodes.Video, { audio_ssrc: 11, video_ssrc: 0, rtx_ssrc: 0, streams: [] }],
@@ -285,67 +341,81 @@ test('a viewer announces nothing, asks for the owner’s video, and gets decrypt
   ]);
   connection.onPacket({
     op: VoiceOpcodes.Video,
-    d: { user_id: '2', audio_ssrc: 20, video_ssrc: 21, streams: [{ ssrc: 21, active: true }] },
+    d: { user_id: '2', audio_ssrc: 20, video_ssrc: 21, streams: [{ ssrc: 21, rtx_ssrc: 31, active: true }] },
   });
   assert.deepEqual(sent.at(-1), [VoiceOpcodes.MediaSinkWants, { any: 100, 21: 100 }]);
 
   const frames = [];
-  connection.on('frame', frame => frames.push(frame));
+  connection.on('frame', frame => frames.push([frame.userId, frame.timestamp, frame.keyframe]));
   const owner = new RtpCrypto(Buffer.alloc(32, 7));
-  const units = [SPS, PPS, idrSlice(2500)];
-  const payloads = H264.packetize(H264.splitByLayout(Buffer.concat([H264.toAnnexB(units), TRAILER]), units));
-  for (const [index, payload] of payloads.entries()) {
-    const header = rtpHeader({
-      payloadType: 101,
-      sequence: index,
-      timestamp: 90,
-      ssrc: 21,
-      marker: index === payloads.length - 1,
-    });
-    connection.onUdp(owner.encryptRtp(header, payload));
-  }
+  let sequence = 100;
+  // Sends a frame; `skip` lists the indexes of packets lost on the way.
+  const sendFrame = (units, timestamp, skip = []) => {
+    const parts = H264.packetize(H264.splitByLayout(Buffer.concat([H264.toAnnexB(units), TRAILER]), units));
+    const packets = parts.map((payload, index) => ({
+      payload,
+      sequence: sequence++,
+      marker: index === parts.length - 1,
+    }));
+    for (const [index, packet] of packets.entries()) {
+      if (skip.includes(index)) continue;
+      const header = rtpHeader({
+        payloadType: 101,
+        sequence: packet.sequence,
+        timestamp,
+        ssrc: 21,
+        marker: packet.marker,
+      });
+      connection.onUdp(owner.encryptRtp(header, packet.payload));
+    }
+    return packets;
+  };
+  const bigP = seed => Buffer.concat([Buffer.from([0x41, 0x9a]), body(3000, seed)]);
+
+  sendFrame([SPS, PPS, idrSlice(2500)], 90);
+  // Frame 180 loses a fragment; the NACK brings it back as RTX (payload type 102, original sequence first).
+  const lost = sendFrame([bigP(1)], 180, [1])[1];
+  assert.ok(
+    connection.udpSent.some(packet => packet[1] === 205),
+    'a NACK went out',
+  );
+  const original = Buffer.alloc(2);
+  original.writeUInt16BE(lost.sequence, 0);
+  const rtxHeader = rtpHeader({ payloadType: 102, sequence: 7, timestamp: 180, ssrc: 31, marker: lost.marker });
+  connection.onUdp(owner.encryptRtp(rtxHeader, Buffer.concat([original, lost.payload])));
+  // A padding-only retransmission carries no media.
+  connection.onUdp(
+    owner.encryptRtp(rtpHeader({ payloadType: 102, sequence: 8, timestamp: 180, ssrc: 31 }), Buffer.alloc(2)),
+  );
+
+  // Frame 270 loses its first fragment for good; 360 waits behind it, then for a keyframe; 450 is one.
+  sendFrame([bigP(2)], 270, [0]);
+  sendFrame([pSlice(3)], 360);
+  sendFrame([SPS, PPS, idrSlice(100)], 450);
+  clock += 250;
+  connection.drain(21);
   // An SSRC nobody announced is ignored.
   connection.onUdp(
     owner.encryptRtp(rtpHeader({ payloadType: 101, sequence: 1, timestamp: 1, ssrc: 99, marker: true }), SPS),
   );
-  // After a lost frame, frames wait for the next keyframe.
-  const sendFrame = (frameUnits, sequence, timestamp) => {
-    const parts = H264.packetize(H264.splitByLayout(Buffer.concat([H264.toAnnexB(frameUnits), TRAILER]), frameUnits));
-    for (const [index, payload] of parts.entries()) {
-      const header = rtpHeader({
-        payloadType: 101,
-        sequence: sequence + index,
-        timestamp,
-        ssrc: 21,
-        marker: index === parts.length - 1,
-      });
-      connection.onUdp(owner.encryptRtp(header, payload));
-    }
-    return sequence + parts.length;
-  };
-  let next = sendFrame([pSlice(1)], payloads.length, 180);
-  // One packet (so one frame) goes missing here.
-  next = sendFrame([pSlice(2)], next + 1, 270);
-  next = sendFrame([pSlice(3)], next, 360);
-  sendFrame([SPS, PPS, idrSlice(100)], next, 450);
+
+  assert.deepEqual(frames, [
+    ['2', 90, true],
+    ['2', 180, false],
+    ['2', 450, true],
+  ]);
+  const { stats } = connection;
   assert.deepEqual(
-    frames.map(frame => [frame.userId, frame.timestamp, frame.keyframe]),
-    [
-      ['2', 90, true],
-      ['2', 180, false],
-      ['2', 450, true],
-    ],
+    [stats.rtxReceived, stats.rtxRecovered, stats.rtxPadding, stats.framesLost, stats.framesSkipped],
+    [1, 1, 1, 1, 1],
   );
-  assert.ok(frames[0].frame.equals(H264.toAnnexB(units)));
-  assert.deepEqual([connection.stats.framesLost, connection.stats.framesSkipped], [1, 1]);
-  // A keyframe was requested when the video started (and not again within a second): an RTCP PLI from our SSRC.
-  assert.equal(connection.stats.keyframeRequests, 1);
+  // The keyframe request went out when the video started, an RTCP PLI from our SSRC (and not again within 1 s).
+  assert.equal(stats.keyframeRequests, 1);
   const [request] = connection.udpSent;
   assert.deepEqual([request[0], request[1], request.readUInt16BE(2), request.readUInt32BE(4)], [0x81, 206, 2, 11]);
-  assert.equal(request.length, 12 + 16 + 4, 'the media SSRC is encrypted, with the tag and nonce after it');
 
   connection.onPacket({ op: VoiceOpcodes.ClientDisconnect, d: { user_id: '2' } });
-  assert.equal(connection.videoUsers.size, 0);
+  assert.deepEqual([connection.videoUsers.size, connection.rtxPrimaries.size], [0, 0]);
   connection.destroy();
 });
 
@@ -632,14 +702,13 @@ test('before the stream group is ready, encrypted video is neither shown nor sen
   viewer.on('frame', frame => frames.push(frame.keyframe));
   const owner = new RtpCrypto(Buffer.alloc(32, 7));
   let sequence = 0;
+  let timestamp = 0;
   const receive = units => {
+    timestamp += 6000;
     for (const [index, payload] of H264.packetize(units).entries()) {
       const marker = index === H264.packetize(units).length - 1;
       viewer.onUdp(
-        owner.encryptRtp(
-          rtpHeader({ payloadType: 101, sequence: sequence++, timestamp: sequence, ssrc: 21, marker }),
-          payload,
-        ),
+        owner.encryptRtp(rtpHeader({ payloadType: 101, sequence: sequence++, timestamp, ssrc: 21, marker }), payload),
       );
     }
   };

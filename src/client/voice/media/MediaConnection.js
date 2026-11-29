@@ -7,8 +7,28 @@ const EventEmitter = require('node:events');
 const { isIPv4 } = require('node:net');
 const { clearInterval, clearTimeout, setInterval, setTimeout } = require('node:timers');
 const { DaveSession, loadDavey } = require('./Dave');
-const { H264Depacketizer, NalType, nalType, packetize, splitAnnexB, splitByLayout, toAnnexB } = require('./H264');
-const { RtpCrypto, pictureLossIndication, rtpHeader, senderReport } = require('./Rtp');
+const {
+  NalType,
+  depacketize,
+  isFrameStart,
+  nalType,
+  packetize,
+  splitAnnexB,
+  splitByLayout,
+  toAnnexB,
+} = require('./H264');
+const { JitterBuffer } = require('./JitterBuffer');
+const {
+  RtpCrypto,
+  genericNack,
+  isRtcp,
+  parseGenericNack,
+  parseReportBlocks,
+  parseRtcp,
+  pictureLossIndication,
+  rtpHeader,
+  senderReport,
+} = require('./Rtp');
 
 const VoiceOpcodes = {
   Identify: 0,
@@ -43,6 +63,12 @@ const VIDEO_CLOCK_RATE = 90_000;
 const KEEP_ALIVE_INTERVAL = 5_000;
 const SENDER_REPORT_INTERVAL = 5_000;
 const KEYFRAME_REQUEST_INTERVAL = 1_000;
+// Sent packets kept for retransmission: about two seconds of a few Mbps stream.
+const HISTORY_SIZE = 2048;
+// How often a viewer checks its jitter buffers for frames that waited too long and packets to ask for again.
+const RECEIVE_POLL_INTERVAL = 20;
+// The shortest time between two retransmissions of one packet.
+const RETRANSMIT_INTERVAL = 20;
 const DISCOVERY_TIMEOUT = 10_000;
 const SpeakingFlags = { None: 0, Soundshare: 1 << 1 };
 // What the official client offers on a stream connection: one screen layer at full quality.
@@ -101,7 +127,13 @@ class MediaConnection extends EventEmitter {
     this.description = null;
     this.connectedClients = new Set();
     this.videoUsers = new Map();
-    this.depacketizers = new Map();
+    this.jitterBuffers = new Map();
+    // RTX SSRC -> primary video SSRC, from the server's Video payloads.
+    this.rtxPrimaries = new Map();
+    // Recently sent video packets (owner), by sequence number, for retransmission.
+    this.history = new Map();
+    this.rtxSequence = crypto.randomInt(0, 2 ** 16);
+    this.receivePoll = null;
     // SSRCs whose next frame must be a keyframe: at the start, and after a lost or undecryptable frame.
     this.awaitingKeyframe = new Set();
     this.keyframeRequests = new Map();
@@ -121,6 +153,19 @@ class MediaConnection extends EventEmitter {
       framesSkipped: 0,
       framesHeld: 0,
       keyframeRequests: 0,
+      nacksSent: 0,
+      packetsRequested: 0,
+      rtxReceived: 0,
+      rtxRecovered: 0,
+      rtxPadding: 0,
+      packetsLate: 0,
+      nacksReceived: 0,
+      packetsNacked: 0,
+      rtxSent: 0,
+      rtxMissed: 0,
+      keyframeRequestsReceived: 0,
+      fractionLost: 0,
+      jitter: 0,
     };
   }
 
@@ -196,13 +241,7 @@ class MediaConnection extends EventEmitter {
         break;
       case VoiceOpcodes.ClientDisconnect:
         this.connectedClients.delete(data.user_id);
-        for (const [ssrc, id] of this.videoUsers) {
-          if (id !== data.user_id) continue;
-          this.videoUsers.delete(ssrc);
-          this.depacketizers.delete(ssrc);
-          this.awaitingKeyframe.delete(ssrc);
-          this.keyframeRequests.delete(ssrc);
-        }
+        for (const [ssrc, id] of this.videoUsers) if (id === data.user_id) this.forgetVideo(ssrc);
         break;
       case VoiceOpcodes.Video:
         this.onVideo(data);
@@ -339,6 +378,9 @@ class MediaConnection extends EventEmitter {
       this.send(VoiceOpcodes.Speaking, { speaking: SpeakingFlags.None, delay: 0, ssrc: this.audioSsrc });
       this.send(VoiceOpcodes.Video, { audio_ssrc: this.audioSsrc, video_ssrc: 0, rtx_ssrc: 0, streams: [] });
       this.sendWants();
+      this.receivePoll = setInterval(() => {
+        for (const ssrc of this.jitterBuffers.keys()) this.drain(ssrc);
+      }, RECEIVE_POLL_INTERVAL).unref();
     }
     this.ready = true;
     this.emit('ready', this.description);
@@ -346,14 +388,29 @@ class MediaConnection extends EventEmitter {
 
   onVideo(data) {
     if (!data.user_id || data.user_id === this.options.userId) return;
-    const layers = data.streams?.length ? data.streams.filter(layer => layer.active !== false) : [];
-    const ssrcs = (layers.length ? layers.map(layer => layer.ssrc) : [data.video_ssrc]).filter(Boolean);
-    for (const [ssrc, id] of this.videoUsers) {
-      if (id === data.user_id && !ssrcs.includes(ssrc)) this.videoUsers.delete(ssrc);
+    const layers = data.streams?.filter(layer => layer.ssrc && layer.active !== false) ?? [];
+    // Without an rtx_ssrc on a negotiated video stream, retransmissions use the next SSRC.
+    const videos = layers.length
+      ? layers.map(layer => ({ ssrc: layer.ssrc, rtx: layer.rtx_ssrc ?? layer.ssrc + 1 }))
+      : data.video_ssrc
+        ? [{ ssrc: data.video_ssrc, rtx: data.video_ssrc + 1 }]
+        : [];
+    const ssrcs = videos.map(video => video.ssrc);
+    for (const [ssrc, id] of this.videoUsers) if (id === data.user_id && !ssrcs.includes(ssrc)) this.forgetVideo(ssrc);
+    for (const { ssrc, rtx } of videos) {
+      this.videoUsers.set(ssrc, data.user_id);
+      this.rtxPrimaries.set(rtx, ssrc);
     }
-    for (const ssrc of ssrcs) this.videoUsers.set(ssrc, data.user_id);
     this.emit('video', { userId: data.user_id, ssrcs });
     if (this.options.role === 'viewer' && this.ready) this.sendWants();
+  }
+
+  forgetVideo(ssrc) {
+    this.videoUsers.delete(ssrc);
+    this.jitterBuffers.delete(ssrc);
+    this.awaitingKeyframe.delete(ssrc);
+    this.keyframeRequests.delete(ssrc);
+    for (const [rtx, primary] of this.rtxPrimaries) if (primary === ssrc) this.rtxPrimaries.delete(rtx);
   }
 
   sendWants() {
@@ -372,29 +429,148 @@ class MediaConnection extends EventEmitter {
       else reject(new Error('The RTC server sent a malformed IP discovery answer.'));
       return;
     }
-    if (this.options.role !== 'viewer' || !this.crypto || message.length < 12) return;
-    const ssrc = message.readUInt32BE(8);
-    const userId = this.videoUsers.get(ssrc);
-    if (!userId) return;
-    const packet = this.crypto.decryptRtp(message);
-    if (packet?.header.payloadType !== H264_PAYLOAD_TYPE) return;
-    this.stats.packetsReceived++;
-    let depacketizer = this.depacketizers.get(ssrc);
-    if (!depacketizer) {
-      depacketizer = new H264Depacketizer();
-      this.depacketizers.set(ssrc, depacketizer);
-      this.awaitingKeyframe.add(ssrc);
-      // A viewer that joins a running stream only gets a keyframe by asking for one.
-      this.requestKeyframe(ssrc);
+    if (!this.crypto || message.length < 12) return;
+    if (isRtcp(message)) {
+      if (this.options.role === 'owner') this.onRtcp(message);
+      return;
     }
-    const lostBefore = depacketizer.framesLost;
-    const assembled = depacketizer.push(packet.header, packet.payload);
-    const lost = depacketizer.framesLost - lostBefore;
+    if (this.options.role === 'viewer') this.onMedia(message);
+  }
+
+  now() {
+    return Date.now();
+  }
+
+  /**
+   * Handles RTCP from the server (owner): retransmits what a Generic NACK asks for, counts keyframe requests, and
+   * keeps the latest loss and jitter of the video.
+   * @param {Buffer} message The encrypted RTCP
+   */
+  onRtcp(message) {
+    const plain = this.crypto.decryptRtcp(message);
+    if (!plain) return;
+    for (const rtcp of parseRtcp(plain)) {
+      if (rtcp.type === 205 && rtcp.count === 1) {
+        const { mediaSsrc, sequences } = parseGenericNack(rtcp.packet);
+        if (mediaSsrc !== this.videoSsrc) continue;
+        this.stats.nacksReceived++;
+        this.stats.packetsNacked += sequences.length;
+        for (const sequence of sequences) this.retransmit(sequence);
+      } else if (rtcp.type === 206 && (rtcp.count === 1 || rtcp.count === 4)) {
+        // PLI names the video SSRC in its header, FIR in its first entry.
+        const offset = rtcp.count === 1 ? 8 : 12;
+        if (rtcp.packet.length < offset + 4 || rtcp.packet.readUInt32BE(offset) !== this.videoSsrc) continue;
+        this.stats.keyframeRequestsReceived++;
+        this.emit('keyframeRequest');
+      } else if (rtcp.type === 200 || rtcp.type === 201) {
+        for (const block of parseReportBlocks(rtcp)) {
+          if (block.ssrc !== this.videoSsrc) continue;
+          this.stats.fractionLost = block.fractionLost;
+          this.stats.jitter = block.jitter;
+        }
+      }
+    }
+  }
+
+  /**
+   * Resends a recently sent video packet as RTX: on the RTX SSRC and payload type, with the original sequence
+   * number in front of the original payload.
+   * @param {number} sequence The sequence number to resend
+   */
+  retransmit(sequence) {
+    const sent = this.history.get(sequence);
+    if (!sent) {
+      this.stats.rtxMissed++;
+      return;
+    }
+    const now = this.now();
+    if (now - sent.resentAt < RETRANSMIT_INTERVAL) return;
+    sent.resentAt = now;
+    const header = rtpHeader({
+      payloadType: H264_RTX_PAYLOAD_TYPE,
+      sequence: this.rtxSequence,
+      timestamp: sent.timestamp,
+      ssrc: this.rtxSsrc,
+      marker: sent.marker,
+    });
+    this.rtxSequence = (this.rtxSequence + 1) & 0xffff;
+    const original = Buffer.alloc(2);
+    original.writeUInt16BE(sequence, 0);
+    this.sendUdp(this.crypto.encryptRtp(header, Buffer.concat([original, sent.payload])));
+    this.stats.rtxSent++;
+  }
+
+  /**
+   * Handles a video packet (viewer): unwraps RTX, then feeds the SSRC's jitter buffer.
+   * @param {Buffer} message The encrypted RTP
+   */
+  onMedia(message) {
+    const ssrc = message.readUInt32BE(8);
+    const repairs = this.rtxPrimaries.get(ssrc);
+    const primary = repairs ?? ssrc;
+    if (!this.videoUsers.has(primary)) return;
+    const packet = this.crypto.decryptRtp(message);
+    if (!packet) return;
+    let { header, payload } = packet;
+    if (repairs === undefined) {
+      if (header.payloadType !== H264_PAYLOAD_TYPE) return;
+    } else {
+      if (header.payloadType !== H264_RTX_PAYLOAD_TYPE) return;
+      // Padding-only retransmissions probe the bandwidth and carry no media.
+      if (payload.length <= 2) {
+        this.stats.rtxPadding++;
+        return;
+      }
+      header = { ...header, sequence: payload.readUInt16BE(0) };
+      payload = payload.subarray(2);
+      this.stats.rtxReceived++;
+    }
+    this.stats.packetsReceived++;
+    let buffer = this.jitterBuffers.get(primary);
+    if (!buffer) {
+      buffer = new JitterBuffer({ isFrameStart });
+      this.jitterBuffers.set(primary, buffer);
+      this.awaitingKeyframe.add(primary);
+      // A viewer that joins a running stream only gets a keyframe by asking for one.
+      this.requestKeyframe(primary);
+    }
+    buffer.push(header, payload, this.now(), repairs !== undefined);
+    this.drain(primary);
+  }
+
+  /**
+   * Takes what a jitter buffer has ready: complete frames, lost frames, and packets to ask for again.
+   * @param {number} ssrc The primary video SSRC
+   */
+  drain(ssrc) {
+    const buffer = this.jitterBuffers.get(ssrc);
+    const userId = this.videoUsers.get(ssrc);
+    if (!buffer || !userId) return;
+    const { frames, lost, nack } = buffer.poll(this.now());
     if (lost) {
       this.stats.framesLost += lost;
       this.awaitingKeyframe.add(ssrc);
     }
-    if (!assembled) return;
+    if (nack.length) this.sendNack(ssrc, nack);
+    let recovered = 0;
+    let late = 0;
+    for (const { stats } of this.jitterBuffers.values()) {
+      recovered += stats.recovered;
+      late += stats.late;
+    }
+    this.stats.rtxRecovered = recovered;
+    this.stats.packetsLate = late;
+    for (const frame of frames) this.onFrame(ssrc, userId, frame);
+  }
+
+  onFrame(ssrc, userId, { timestamp, payloads }) {
+    const assembled = depacketize(payloads);
+    if (!assembled) {
+      this.stats.framesLost++;
+      this.awaitingKeyframe.add(ssrc);
+      this.requestKeyframe(ssrc);
+      return;
+    }
     const frame = this.dave ? this.dave.decrypt(this.davey.MediaType.VIDEO, assembled, userId) : assembled;
     if (!frame) {
       this.stats.framesUndecryptable++;
@@ -412,7 +588,18 @@ class MediaConnection extends EventEmitter {
       }
       this.awaitingKeyframe.delete(ssrc);
     }
-    this.emit('frame', { userId, frame, keyframe, timestamp: packet.header.timestamp });
+    this.emit('frame', { userId, frame, keyframe, timestamp });
+  }
+
+  /**
+   * Asks for lost packets of a video SSRC with a Generic NACK.
+   * @param {number} ssrc The primary video SSRC
+   * @param {number[]} sequences The lost sequence numbers
+   */
+  sendNack(ssrc, sequences) {
+    this.sendUdp(this.crypto.encryptRtcp(genericNack(this.audioSsrc, ssrc, sequences)));
+    this.stats.nacksSent++;
+    this.stats.packetsRequested += sequences.length;
   }
 
   /**
@@ -420,8 +607,8 @@ class MediaConnection extends EventEmitter {
    * @param {number} ssrc The video SSRC
    */
   requestKeyframe(ssrc) {
-    const now = Date.now();
-    if (!this.crypto || now - (this.keyframeRequests.get(ssrc) ?? 0) < KEYFRAME_REQUEST_INTERVAL) return;
+    const now = this.now();
+    if (!this.crypto || now - (this.keyframeRequests.get(ssrc) ?? -Infinity) < KEYFRAME_REQUEST_INTERVAL) return;
     this.keyframeRequests.set(ssrc, now);
     this.sendUdp(this.crypto.encryptRtcp(pictureLossIndication(this.audioSsrc, ssrc)));
     this.stats.keyframeRequests++;
@@ -452,13 +639,16 @@ class MediaConnection extends EventEmitter {
     }
     const payloads = packetize(wireUnits);
     for (const [index, payload] of payloads.entries()) {
+      const marker = index === payloads.length - 1;
       const header = rtpHeader({
         payloadType: H264_PAYLOAD_TYPE,
         sequence: this.sequence,
         timestamp,
         ssrc: this.videoSsrc,
-        marker: index === payloads.length - 1,
+        marker,
       });
+      this.history.set(this.sequence, { payload, timestamp, marker, resentAt: -Infinity });
+      if (this.history.size > HISTORY_SIZE) this.history.delete(this.history.keys().next().value);
       this.sequence = (this.sequence + 1) & 0xffff;
       this.sendUdp(this.crypto.encryptRtp(header, payload));
       this.packetCount++;
@@ -514,6 +704,7 @@ class MediaConnection extends EventEmitter {
     clearInterval(this.heartbeat);
     clearInterval(this.keepAlive);
     clearInterval(this.senderReports);
+    clearInterval(this.receivePoll);
     if (this.pendingDiscovery) clearTimeout(this.pendingDiscovery.timer);
     try {
       if (this.ws && this.ws.readyState <= WebSocket.OPEN) this.ws.close(1000);
@@ -530,4 +721,4 @@ class MediaConnection extends EventEmitter {
   }
 }
 
-module.exports = { CODECS, H264_PAYLOAD_TYPE, MediaConnection, VIDEO_CLOCK_RATE, VoiceOpcodes };
+module.exports = { CODECS, H264_PAYLOAD_TYPE, H264_RTX_PAYLOAD_TYPE, MediaConnection, VIDEO_CLOCK_RATE, VoiceOpcodes };
