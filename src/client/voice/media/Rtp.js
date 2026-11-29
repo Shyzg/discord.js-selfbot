@@ -223,6 +223,7 @@ function parseReportBlocks({ type, count, packet }) {
  * @private
  */
 function parseGenericNack(packet) {
+  if (packet.length < 12) return { mediaSsrc: 0, sequences: [] };
   const sequences = [];
   for (let offset = 12; offset + 4 <= packet.length; offset += 4) {
     const pid = packet.readUInt16BE(offset);

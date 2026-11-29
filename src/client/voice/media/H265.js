@@ -64,17 +64,22 @@ function depacketize(payloads) {
     if (payload.length < 2) continue;
     const type = nalType(payload);
     if (type === AGGREGATION) {
+      if (fragment) return null;
       let offset = 2;
       while (offset + 2 <= payload.length) {
         const size = payload.readUInt16BE(offset);
         offset += 2;
+        if (size === 0 || offset + size > payload.length) return null;
         parts.push(START_CODE, payload.subarray(offset, offset + size));
         offset += size;
       }
     } else if (type === FRAGMENT) {
       if (payload.length < 3) return null;
       const fuHeader = payload[2];
-      if (fuHeader & 0x80) fragment = [Buffer.from([(payload[0] & 0x81) | ((fuHeader & 0x3f) << 1), payload[1]])];
+      if (fuHeader & 0x80) {
+        if (fragment) return null;
+        fragment = [Buffer.from([(payload[0] & 0x81) | ((fuHeader & 0x3f) << 1), payload[1]])];
+      }
       if (!fragment) return null;
       fragment.push(payload.subarray(3));
       if (fuHeader & 0x40) {
@@ -82,6 +87,7 @@ function depacketize(payloads) {
         fragment = null;
       }
     } else if (type < AGGREGATION) {
+      if (fragment) return null;
       parts.push(START_CODE, payload);
     }
   }

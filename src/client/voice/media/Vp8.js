@@ -61,7 +61,13 @@ const isFrameStart = payload => payload.length > 1 && (payload[0] & 0x10) !== 0 
  */
 function depacketize(payloads) {
   if (!payloads.length || !isFrameStart(payloads[0])) return null;
-  return Buffer.concat(payloads.map(payload => payload.subarray(descriptorLength(payload))));
+  const parts = [];
+  for (const payload of payloads) {
+    const length = descriptorLength(payload);
+    if (length > payload.length) return null;
+    parts.push(payload.subarray(length));
+  }
+  return Buffer.concat(parts);
 }
 
 /**
@@ -72,4 +78,4 @@ function depacketize(payloads) {
  */
 const isKeyframe = frame => frame.length > 0 && (frame[0] & 0x01) === 0;
 
-module.exports = { depacketize, descriptorLength, isFrameStart, isKeyframe, packetize };
+module.exports = { depacketize, isFrameStart, isKeyframe, packetize };

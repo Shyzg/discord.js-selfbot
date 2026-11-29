@@ -4,6 +4,8 @@ const { sequenceDiff } = require('./Rtp');
 
 const next = sequence => (sequence + 1) & 0xffff;
 const previous = sequence => (sequence - 1) & 0xffff;
+// Consecutive "late" packets that signal a sequence space jump (e.g. a long stall or SFU reset) rather than reordering.
+const MAX_CONSECUTIVE_LATE = 30;
 
 /**
  * Puts the RTP packets of one video SSRC back in order and groups them into frames, codec-agnostically. Gaps are
@@ -33,6 +35,7 @@ class JitterBuffer {
     this.waitingSince = null;
     this.nacks = new Map();
     this.pendingLost = 0;
+    this.consecutiveLate = 0;
     this.stats = { framesLost: 0, recovered: 0, late: 0 };
   }
 
@@ -48,16 +51,26 @@ class JitterBuffer {
     const { sequence } = header;
     if (this.nextSequence !== null && sequenceDiff(sequence, this.nextSequence) < 0) {
       this.stats.late++;
-      return;
+      this.consecutiveLate++;
+      if (this.consecutiveLate < MAX_CONSECUTIVE_LATE) return;
+      this.reset();
+    } else {
+      this.consecutiveLate = 0;
+    }
+    if (this.highest !== null && sequenceDiff(sequence, this.highest) > this.capacity) {
+      this.reset();
     }
     if (this.packets.has(sequence)) return;
     this.packets.set(sequence, { payload, timestamp: header.timestamp, marker: header.marker, arrival: now });
     if (this.nacks.delete(sequence) && repaired) this.stats.recovered++;
-    if (this.nextSequence === null && this.startsFrame(sequence)) this.nextSequence = sequence;
+    if (this.nextSequence === null && this.startsFrame(sequence)) {
+      this.nextSequence = sequence;
+      this.dropBefore(sequence);
+    }
     if (this.highest === null) {
       this.highest = sequence;
     } else if (sequenceDiff(sequence, this.highest) > 0) {
-      if (this.nextSequence !== null) {
+      if (this.nextSequence !== null && this.maxNacks > 0) {
         for (let missing = next(this.highest); missing !== sequence; missing = next(missing)) {
           if (!this.packets.has(missing)) this.nacks.set(missing, { last: 0, count: 0 });
         }
@@ -65,6 +78,25 @@ class JitterBuffer {
       this.highest = sequence;
     }
     if (this.packets.size > this.capacity) this.trim();
+  }
+
+  reset() {
+    this.packets.clear();
+    this.nacks.clear();
+    this.nextSequence = null;
+    this.highest = null;
+    this.waitingSince = null;
+    this.consecutiveLate = 0;
+    this.pendingLost++;
+  }
+
+  dropBefore(sequence) {
+    for (const stored of this.packets.keys()) {
+      if (sequenceDiff(stored, sequence) < 0) this.packets.delete(stored);
+    }
+    for (const missing of this.nacks.keys()) {
+      if (sequenceDiff(missing, sequence) < 0) this.nacks.delete(missing);
+    }
   }
 
   /**
@@ -161,6 +193,7 @@ class JitterBuffer {
     this.pendingLost++;
     this.nextSequence =
       sequences.slice(sequences.length - this.capacity).find(sequence => this.startsFrame(sequence)) ?? null;
+    if (this.nextSequence !== null) this.dropBefore(this.nextSequence);
     this.waitingSince = null;
   }
 }
