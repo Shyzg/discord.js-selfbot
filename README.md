@@ -231,6 +231,30 @@ await broadcast.play(ffmpeg.stdio[3], { audio: ffmpeg.stdio[4] });
 
 Video and audio keep one clock from the start of `play()`, and an input that fails stops both.
 
+A broadcast can also send lower layers of its video (simulcast), each from an input of its own in the same codec, such as more outputs of the same ffmpeg. Declare them to `goLive()` and give `play()` one input for each:
+
+```js
+const broadcast = await client.streams.goLive(channel, {
+  width: 1280,
+  height: 720,
+  fps: 30,
+  layers: [{ width: 640, height: 360, quality: 50 }],
+});
+const encode =
+  '-r 30 -c:v libx264 -preset veryfast -tune zerolatency -bf 0 -g 30 -pix_fmt yuv420p -bsf:v h264_mp4toannexb -f h264';
+const ffmpeg = spawn(
+  'ffmpeg',
+  [
+    ...'-i video.mp4 -filter_complex [0:v]split=2[a][b];[a]scale=1280:720[high];[b]scale=640:360[low]'.split(' '),
+    ...`-map [high] ${encode} pipe:3 -map [low] ${encode} pipe:4`.split(' '),
+  ],
+  { stdio: ['ignore', 'ignore', 'inherit', 'pipe', 'pipe'] },
+);
+await broadcast.play(ffmpeg.stdio[3], { layers: [ffmpeg.stdio[4]] });
+```
+
+Each viewer gets one layer. A broadcast does not send a layer that no viewer wants, so a lower layer costs upload only while someone takes it. In our tests the official app always took the main layer, even when its view was resized, while a viewer of this library took the one it asked for.
+
 Discord picks a codec each viewer can decode, but a broadcast sends only its own, so a viewer whose client cannot decode it cannot watch (the official app shows error 2021, "Stream failed to start"). In our tests all five played between two clients of this library, and the desktop app played H264, VP8 and VP9; on the test device the app could not decode H265 or AV1. Use H264 when viewers are on the official app.
 
 A viewer receives each frame end-to-end decrypted, in the codec the stream uses. `createVideoStream()` writes them as Annex-B (H264, H265) or IVF (VP8, VP9, AV1), which ffmpeg recognizes without `-f`:
@@ -245,14 +269,14 @@ viewer.stop();
 
 The stream audio comes as `audio` events, one decrypted Opus packet each, and `createAudioStream()` writes it as Ogg Opus, for example to `spawn('ffplay', ['-nodisp', '-i', '-']).stdin`.
 
-A viewer accepts all five codecs, and each `frame` event says which one it carries. Code that writes frames straight to an H264 decoder should use `createVideoStream()`, or keep to H264 with `client.streams.watch(member.voice, { codecs: ['H264'] })`.
+A viewer takes one layer of a stream with several: the best at or below `quality` (`watch(stream, { quality: 50 })`, 100 by default), and `viewer.setQuality()` switches at the next keyframe. It accepts all five codecs, and each `frame` event says which one it carries. Code that writes frames straight to an H264 decoder should use `createVideoStream()`, or keep to H264 with `client.streams.watch(member.voice, { codecs: ['H264'] })`.
 
 `voiceState.streaming` and `voiceState.streamKey` show who is live, and so do the voice states of a call (`dm.call.voiceStates`), which `watch()` also takes. `client.streams.fetchPreview(voiceState)` returns a stream's preview image, and `client.streams.cache` holds the streams this session created or watches.
 
 Limits:
 
-- One video layer. VP9 with several spatial layers is not reassembled.
-- Lost packets are asked for (NACK) and resent (RTX) in both directions. A frame still incomplete after 200 ms is skipped, and the viewer asks for a keyframe and starts again from it. A broadcast cannot make its input produce a keyframe on request (it emits `keyframeRequest`), so keep the keyframe interval short.
+- VP9 with several spatial layers (SVC) is not reassembled; simulcast layers are separate streams and work with every codec.
+- Lost packets are asked for (NACK) and resent (RTX) in both directions. A frame still incomplete after 200 ms is skipped, and the viewer asks for a keyframe and starts again from it. A broadcast cannot make its input produce a keyframe on request (it emits `keyframeRequest` with the layer's quality), so keep the keyframe interval short.
 
 ### Other bots' slash commands, buttons and select menus
 
