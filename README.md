@@ -215,6 +215,22 @@ For another codec, pass `codec` to `goLive()` and swap the encoder options, keep
 | `VP9`   | `-c:v libvpx-vp9 -deadline realtime -cpu-used 8 -lag-in-frames 0 -auto-alt-ref 0 -row-mt 1 -g 30` | `-f ivf`  |
 | `AV1`   | `-c:v libsvtav1 -preset 12 -svtav1-params rtc=1:rc=2 -g 30`                                       | `-f ivf`  |
 
+A broadcast also sends stream audio when `play()` gets an Ogg Opus stream as `audio`, such as a second output of the same ffmpeg. `-page_duration 20000` puts each packet in a page of its own, so the audio is not held back a second at a time:
+
+```js
+const ffmpeg = spawn(
+  'ffmpeg',
+  [
+    ...`-i video.mp4 -map 0:v ${encode} -bsf:v h264_mp4toannexb -f h264 pipe:3`.split(' '),
+    ...'-map 0:a -c:a libopus -b:a 128k -ac 2 -page_duration 20000 -f ogg pipe:4'.split(' '),
+  ],
+  { stdio: ['ignore', 'ignore', 'inherit', 'pipe', 'pipe'] },
+);
+await broadcast.play(ffmpeg.stdio[3], { audio: ffmpeg.stdio[4] });
+```
+
+Video and audio keep one clock from the start of `play()`, and an input that fails stops both.
+
 Discord picks a codec each viewer can decode, but a broadcast sends only its own, so a viewer whose client cannot decode it cannot watch (the official app shows error 2021, "Stream failed to start"). In our tests all five played between two clients of this library, and the desktop app played H264, VP8 and VP9; on the test device the app could not decode H265 or AV1. Use H264 when viewers are on the official app.
 
 A viewer receives each frame end-to-end decrypted, in the codec the stream uses. `createVideoStream()` writes them as Annex-B (H264, H265) or IVF (VP8, VP9, AV1), which ffmpeg recognizes without `-f`:
@@ -227,13 +243,15 @@ viewer.createVideoStream().pipe(ffplay.stdin);
 viewer.stop();
 ```
 
+The stream audio comes as `audio` events, one decrypted Opus packet each, and `createAudioStream()` writes it as Ogg Opus, for example to `spawn('ffplay', ['-nodisp', '-i', '-']).stdin`.
+
 A viewer accepts all five codecs, and each `frame` event says which one it carries. Code that writes frames straight to an H264 decoder should use `createVideoStream()`, or keep to H264 with `client.streams.watch(member.voice, { codecs: ['H264'] })`.
 
 `voiceState.streaming` and `voiceState.streamKey` show who is live, and so do the voice states of a call (`dm.call.voiceStates`), which `watch()` also takes. `client.streams.fetchPreview(voiceState)` returns a stream's preview image, and `client.streams.cache` holds the streams this session created or watches.
 
 Limits:
 
-- One video layer, with no stream audio. VP9 with several spatial layers is not reassembled.
+- One video layer. VP9 with several spatial layers is not reassembled.
 - Lost packets are asked for (NACK) and resent (RTX) in both directions. A frame still incomplete after 200 ms is skipped, and the viewer asks for a keyframe and starts again from it. A broadcast cannot make its input produce a keyframe on request (it emits `keyframeRequest`), so keep the keyframe interval short.
 
 ### Other bots' slash commands, buttons and select menus

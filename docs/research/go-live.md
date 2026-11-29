@@ -504,13 +504,14 @@ What the live runs showed while #29 and #30 were built (2026-11-28 and 29). They
 | DM calls            | Joining a 1:1 DM's voice started its call (CALL_CREATE) without ringing anyone. `@discordjs/voice` works there when given the channel id as its `guildId`, as long as two things hold. Op 4 goes out with `guild_id: null`. The call's VOICE_SERVER_UPDATE, which names `channel_id`, comes in with `guild_id` set to that channel id. The voice's DAVE group is the channel id, and call streams use `call:{channel_id}:{owner_id}`.                                                                                              | §4, §7, §8.2              |
 | Video codecs        | All five codecs (H264, H265, VP8, VP9, AV1) streamed between two library clients with DAVE on (2026-11-29). Every frame was encrypted, a viewer joining late got a keyframe after one PLI, and ffmpeg decoded its output with no errors, including IVF input at a variable frame rate. The desktop app played H264, VP8 and VP9, sent on payload types 101, 105 and 107. On the test device it could not decode H265 or AV1, and showed error 2021 "Stream failed to start".                                                       | §6.5                      |
 | Codec negotiation   | An owner offering only its input's codec got that codec back in Session Description every time. When the owner also offered H264 to encode, it got op 14 `video_codec: H264` each time the app joined an H265 or AV1 stream, and its own codec back when the app left. A viewer's Session Description named its own first choice (H264) even when the stream was VP8. The SFU forwards the owner's codec, so a viewer tells codecs apart by payload type. With a library viewer offering all five codecs, the app still sent H264. | §6.5                      |
+| Stream audio        | Opus on payload type 120 from the owner's audio SSRC (the Ready `ssrc`). A 440 Hz tone went between two library clients with DAVE on: 26 s decoded at an estimated 438 Hz, with no decoder errors. The desktop app played the library's tone. The app's own stream audio reached a library viewer, and op 12 (`audio_ssrc`) and op 5 both named its SSRC: 1,496 packets in 30 s, 9 lost, 29.9 s decoded with no errors. Opus silence (`F8 FF FE`) goes in the clear, as with `@discordjs/voice`.                                   | §6.3                      |
 
 Still open after the live runs:
 
 - `call:` keys in group DMs;
 - streams in stage channels;
 - whether ops 18 and 20 work with only a voice state;
-- stream audio and simulcast;
+- simulcast;
 - whether an app viewer that can decode H265 or AV1 keeps watching when another viewer makes the server ask for H264;
 - a real stream-server failover;
 - preview uploads and `/notify`;

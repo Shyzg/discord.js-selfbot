@@ -1,6 +1,7 @@
 'use strict';
 
 const { Buffer } = require('node:buffer');
+const crypto = require('node:crypto');
 const EventEmitter = require('node:events');
 const { Readable } = require('node:stream');
 const { clearTimeout, setTimeout } = require('node:timers');
@@ -8,7 +9,8 @@ const { setTimeout: sleep } = require('node:timers/promises');
 const { VideoCodecs } = require('./Codecs');
 const { AccessUnitReader, readAccessUnit } = require('./H264');
 const { FourCC, IvfReader, ivfFrame, ivfHeader } = require('./Ivf');
-const { VIDEO_CLOCK_RATE } = require('./MediaConnection');
+const { AUDIO_CLOCK_RATE, VIDEO_CLOCK_RATE } = require('./MediaConnection');
+const { HeaderType, OPUS_TAGS, OggOpusReader, SILENCE_FRAME, oggPage, opusHead, opusSamples } = require('./Ogg');
 const { DiscordjsError, ErrorCodes } = require('../../../errors');
 const Events = require('../../../util/Events');
 const { resolveImage } = require('../../../util/DataResolver');
@@ -141,7 +143,10 @@ class StreamSession extends EventEmitter {
           if (this.connection === connection && !this.ended)
             this._end(code === 4014 ? 'disconnected' : `closed_${code}`);
         });
-        if (this.role === 'viewer') connection.on('frame', frame => this.emit('frame', frame));
+        if (this.role === 'viewer') {
+          connection.on('frame', frame => this.emit('frame', frame));
+          connection.on('audio', packet => this.emit('audio', packet));
+        }
         /**
          * Emitted when a viewer asks for a keyframe (RTCP PLI or FIR). The library cannot make the input's encoder
          * produce one; keep the keyframe interval short (ffmpeg `-g` equal to the frame rate).
@@ -232,6 +237,7 @@ class StreamBroadcast extends StreamSession {
     this.playing = false;
 
     this.timestamp = Math.floor(Math.random() * 2 ** 32);
+    this.audioTimestamp = Math.floor(Math.random() * 2 ** 32);
     this.awaitKeyframe = true;
   }
 
@@ -242,27 +248,91 @@ class StreamBroadcast extends StreamSession {
    * - for VP8, VP9 and AV1, an IVF stream (`ffmpeg -f ivf -`), paced by the time of each frame, so the frame rate may
    * vary
    * - for any codec, {@link StreamInputFrame}s, each sent at its own time
+   *
+   * Stream audio, if given, is an Ogg Opus stream (`ffmpeg -c:a libopus -page_duration 20000 -f ogg -`), paced by its
+   * own packets on the same clock as the video, so both should start together, as two outputs of one ffmpeg.
    * @param {ReadableStream|AsyncIterable<Buffer|StreamInputFrame>} input The video
-   * @returns {Promise<void>}
+   * @param {StreamPlayOptions} [options={}] The stream audio
+   * @returns {Promise<void>} Resolves when the inputs end, rejects if either cannot be read (which stops both)
    */
-  async play(input) {
+  async play(input, { audio = null } = {}) {
     if (this.ended) throw new DiscordjsError(ErrorCodes.StreamEnded);
     if (this.playing) throw new DiscordjsError(ErrorCodes.StreamAlreadyPlaying);
     this.playing = true;
     // A new input is a new encoder session: start it at a keyframe.
     this.awaitKeyframe = true;
+    // One clock for video and audio; an input that fails stops the other.
+    const run = { start: Date.now(), stopped: false };
+    const guard = promise =>
+      promise.catch(error => {
+        run.stopped = true;
+        throw error;
+      });
+    const results = await Promise.allSettled([
+      guard(this._playVideo(input, run)),
+      ...(audio ? [guard(this._playAudio(audio, run))] : []),
+    ]);
+    this.playing = false;
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
+  }
+
+  async _playVideo(input, run) {
     const codec = VideoCodecs[this.video.codec];
     const reader = codec.input === 'annexb' ? new AccessUnitReader(codec.name) : new IvfReader(codec.name);
-    const pacing = { start: Date.now(), base: this.timestamp, origin: null, elapsed: 0, index: 0 };
-    try {
-      for await (const chunk of input) {
-        if (this.ended) break;
-        await this._sendFrames(this._read(codec, reader, chunk), pacing);
-      }
-      if (!this.ended) await this._sendFrames(reader.end(), pacing);
-    } finally {
-      this.playing = false;
+    const pacing = { run, base: this.timestamp, origin: null, elapsed: 0, index: 0 };
+    for await (const chunk of input) {
+      if (this.ended || run.stopped) return;
+      await this._sendFrames(this._read(codec, reader, chunk), pacing);
     }
+    if (!this.ended && !run.stopped) await this._sendFrames(reader.end(), pacing);
+  }
+
+  async _playAudio(input, run) {
+    const reader = new OggOpusReader();
+    const pacing = { base: this.audioTimestamp, origin: null, marker: true, paused: false };
+    for await (const chunk of input) {
+      if (this.ended || run.stopped) return;
+      for (const { packet, sample, samples } of reader.push(chunk)) {
+        if (this.ended || run.stopped) return;
+        pacing.origin ??= sample;
+        const offset = sample - pacing.origin;
+        const wait = run.start + (offset * 1000) / AUDIO_CLOCK_RATE - Date.now();
+        // biome-ignore lint/performance/noAwaitInLoops: packets go out one at a time, each at its time
+        if (wait > 0) await sleep(wait);
+        const timestamp = (pacing.base + offset) >>> 0;
+        this.audioTimestamp = (timestamp + samples) >>> 0;
+        if (this.paused) {
+          // Silence when the pause starts, and a new talkspurt on resume.
+          if (!pacing.paused) pacing.resumeAt = this._sendSilence(timestamp);
+          pacing.paused = true;
+          pacing.marker = true;
+          continue;
+        }
+        // Not before the silence sent at the pause is over: timestamps never go back.
+        if (pacing.paused && ((timestamp - pacing.resumeAt) | 0) < 0) continue;
+        pacing.paused = false;
+        // A packet that could not go out (the group not ready yet) leaves a gap: the next one starts a talkspurt.
+        pacing.marker = !this.connection?.sendAudio(packet, timestamp, pacing.marker);
+      }
+    }
+    if (!this.ended && !run.stopped && !pacing.paused) this.audioTimestamp = this._sendSilence(this.audioTimestamp);
+  }
+
+  /**
+   * Sends five frames of silence, as Discord asks when audio stops, so that decoders do not blend what came before
+   * with what comes next.
+   * @param {number} from The RTP timestamp of the first frame
+   * @returns {number} The timestamp after the last frame
+   * @private
+   */
+  _sendSilence(from) {
+    let timestamp = from;
+    for (let index = 0; index < 5; index++) {
+      this.connection?.sendAudio(SILENCE_FRAME, timestamp);
+      timestamp = (timestamp + opusSamples(SILENCE_FRAME)) >>> 0;
+    }
+    return timestamp;
   }
 
   _read(codec, reader, chunk) {
@@ -284,13 +354,13 @@ class StreamBroadcast extends StreamSession {
   async _sendFrames(frames, pacing) {
     const { fps } = this.video;
     for (const frame of frames) {
-      if (this.ended) return;
+      if (this.ended || pacing.run.stopped) return;
       // Annex-B frames come at the frame rate; IVF and timed frames carry their own time.
       const time = frame.time ?? (pacing.index * 1000) / fps;
       pacing.index++;
       pacing.origin ??= time;
       pacing.elapsed = Math.max(pacing.elapsed, time - pacing.origin);
-      const wait = pacing.start + pacing.elapsed - Date.now();
+      const wait = pacing.run.start + pacing.elapsed - Date.now();
       // biome-ignore lint/performance/noAwaitInLoops: frames go out one at a time, each at its time
       if (wait > 0) await sleep(wait);
       const timestamp = (pacing.base + Math.round((pacing.elapsed * VIDEO_CLOCK_RATE) / 1000)) >>> 0;
@@ -401,6 +471,51 @@ class StreamViewer extends StreamSession {
   }
 
   /**
+   * Creates a readable stream of the stream audio as Ogg Opus, ready for a decoder (`ffmpeg -i -`). It ends with the
+   * session.
+   * @returns {Readable}
+   * @example
+   * const viewer = await client.streams.watch(member.voice);
+   * viewer.createAudioStream().pipe(fs.createWriteStream('stream.ogg'));
+   */
+  createAudioStream() {
+    const output = new Readable({ read() {} });
+    const serial = crypto.randomInt(0, 2 ** 32);
+    let sequence = 0;
+    let last = null;
+    let start = 0;
+    const onAudio = ({ packet, timestamp }) => {
+      if (last === null) {
+        output.push(
+          oggPage({ type: HeaderType.First, granule: 0, serial, sequence: sequence++, packets: [opusHead()] }),
+        );
+        output.push(oggPage({ granule: 0, serial, sequence: sequence++, packets: [OPUS_TAGS] }));
+      } else {
+        // Granule positions count 48 kHz samples from the first packet; RTP timestamps wrap around.
+        start += Math.max(0, (timestamp - last) | 0);
+      }
+      last = timestamp;
+      output.push(oggPage({ granule: start + opusSamples(packet), serial, sequence: sequence++, packets: [packet] }));
+    };
+    const detach = () => {
+      this.off('audio', onAudio);
+      this.off('end', finish);
+    };
+    const finish = () => {
+      detach();
+      if (!output.destroyed) output.push(null);
+    };
+    if (this.ended) {
+      output.push(null);
+      return output;
+    }
+    this.on('audio', onAudio);
+    this.once('end', finish);
+    output.once('close', detach);
+    return output;
+  }
+
+  /**
    * Stops watching the stream.
    * @returns {this}
    */
@@ -424,6 +539,26 @@ class StreamViewer extends StreamSession {
  * @property {Buffer} frame The frame: an access unit as Annex-B for H264 and H265, a temporal unit for AV1
  * @property {boolean} keyframe Whether a decoder can start at it
  * @property {number} timestamp Its RTP timestamp, on the 90 kHz video clock
+ */
+
+/**
+ * Emitted for every packet of the stream's audio.
+ * @event StreamViewer#audio
+ * @param {StreamAudioPacket} packet The packet
+ */
+
+/**
+ * A decrypted packet of stream audio.
+ * @typedef {Object} StreamAudioPacket
+ * @property {Snowflake} userId The user who sent it
+ * @property {Buffer} packet The Opus packet
+ * @property {number} timestamp Its RTP timestamp, on the 48 kHz Opus clock
+ */
+
+/**
+ * What else to play with the video.
+ * @typedef {Object} StreamPlayOptions
+ * @property {?(ReadableStream|AsyncIterable<Buffer>)} [audio=null] Stream audio, as Ogg Opus
  */
 
 /**

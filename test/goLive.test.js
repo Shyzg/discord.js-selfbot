@@ -5,15 +5,18 @@ const assert = require('node:assert/strict');
 const { Buffer } = require('node:buffer');
 const crypto = require('node:crypto');
 const EventEmitter = require('node:events');
+const { readFileSync } = require('node:fs');
+const path = require('node:path');
 const { Readable } = require('node:stream');
 const { test } = require('node:test');
-const { setImmediate: tick } = require('node:timers/promises');
+const { setImmediate: tick, setTimeout: sleep } = require('node:timers/promises');
 const { ChannelType } = require('discord-api-types/v10');
 const { Client, Events, GoLiveStream, StreamBroadcast, StreamViewer } = require('../src');
 const H264 = require('../src/client/voice/media/H264');
 const { IvfReader, ivfFrame, ivfHeader } = require('../src/client/voice/media/Ivf');
 const { JitterBuffer } = require('../src/client/voice/media/JitterBuffer');
 const { MediaConnection, VoiceOpcodes } = require('../src/client/voice/media/MediaConnection');
+const { OggOpusReader, SILENCE_FRAME, oggCrc } = require('../src/client/voice/media/Ogg');
 const {
   RtpCrypto,
   genericNack,
@@ -475,6 +478,11 @@ function streamingClient({ ownerStreaming = false } = {}) {
         connection.frames.push({ types: frame.units?.map(H264.nalType), frame, timestamp });
         return true;
       },
+      audio: [],
+      sendAudio(packet, timestamp, marker = false) {
+        connection.audio.push({ packet, timestamp, marker });
+        return true;
+      },
       destroy() {
         connection.destroyed = true;
       },
@@ -714,6 +722,111 @@ test('a viewer’s video stream is Annex-B for H264 and H265, IVF for the others
     true,
     'a stopped viewer gives an empty stream',
   );
+  client.destroy();
+});
+
+async function liveBroadcast(options) {
+  const harness = streamingClient();
+  const live = harness.client.streams.goLive('11', options);
+  await tick();
+  harness.dispatch('STREAM_CREATE', created('guild:10:11:1'));
+  harness.dispatch('STREAM_SERVER_UPDATE', server('guild:10:11:1'));
+  return { ...harness, broadcast: await live };
+}
+
+test('play sends stream audio on the video’s clock, with silence when it pauses and when it ends', async () => {
+  const { client, media, broadcast } = await liveBroadcast({ fps: 1000 });
+  // Eleven 20 ms packets of a tone.
+  const ogg = readFileSync(path.join(__dirname, 'fixtures', 'opus-20ms.ogg'));
+  const keyframe = () => Readable.from([annexB([SPS, PPS, idrSlice(50)])]);
+  const { audio } = media[0];
+  const silent = packet => packet.packet.equals(SILENCE_FRAME);
+  const gaps = () => audio.slice(1).map((packet, index) => (packet.timestamp - audio[index].timestamp) >>> 0);
+  const started = Date.now();
+  await broadcast.play(keyframe(), { audio: Readable.from([ogg]) });
+  assert.ok(Date.now() - started >= 190, 'paced at 20 ms a packet');
+  assert.equal(media[0].frames.length, 1, 'the video went out too');
+  assert.equal(audio.length, 11 + 5);
+  assert.deepEqual(
+    audio.map(packet => packet.marker),
+    [true, ...Array(15).fill(false)],
+  );
+  assert.deepEqual(gaps(), Array(15).fill(960));
+  assert.ok(audio.slice(11).every(silent), 'five frames of silence at the end');
+
+  // Paused for the first ~30 ms: silence, then the tone again as a new talkspurt once the silence is over (packet 5),
+  // never going back in time.
+  audio.length = 0;
+  broadcast.setPaused(true);
+  setTimeout(() => broadcast.setPaused(false), 30);
+  await broadcast.play(keyframe(), { audio: Readable.from([ogg]) });
+  assert.ok(audio.slice(0, 5).every(silent));
+  assert.ok(!silent(audio[5]) && audio[5].marker);
+  assert.ok(audio.slice(-5).every(silent));
+  assert.equal(audio.length, 5 + 6 + 5);
+  assert.ok(gaps().every(gap => gap > 0 && gap < 2 ** 31));
+
+  // Video alone sends no audio.
+  audio.length = 0;
+  await broadcast.play(keyframe());
+  assert.equal(audio.length, 0);
+  broadcast.end();
+  client.destroy();
+});
+
+test('an audio input that cannot be read rejects play and stops the video with it', async () => {
+  const { client, broadcast } = await liveBroadcast({ fps: 1000 });
+  let produced = 0;
+  async function* video() {
+    for (let index = 0; index < 50; index++) {
+      produced++;
+      yield annexB(index === 0 ? [SPS, PPS, idrSlice(50)] : [pSlice(index)]);
+      await sleep(5);
+    }
+  }
+  const mp3 = Readable.from([Buffer.from('ID3 this is an MP3, not Ogg Opus')]);
+  await assert.rejects(broadcast.play(video(), { audio: mp3 }), { code: 'StreamInputInvalid' });
+  assert.ok(produced < 50, 'the video input stopped');
+  assert.equal(broadcast.playing, false);
+  client.destroy();
+});
+
+test('a viewer’s audio stream is Ogg Opus, its granule positions following the RTP timestamps', async () => {
+  const { client, media, dispatch } = streamingClient({ ownerStreaming: true });
+  const watching = client.streams.watch('guild:10:11:2');
+  await tick();
+  dispatch('STREAM_CREATE', created('guild:10:11:2'));
+  dispatch('STREAM_SERVER_UPDATE', server('guild:10:11:2'));
+  const viewer = await watching;
+  const heard = [];
+  viewer.on('audio', ({ timestamp }) => heard.push(timestamp));
+  const stream = viewer.createAudioStream();
+  const chunks = [];
+  stream.on('data', chunk => chunks.push(chunk));
+  const ended = EventEmitter.once(stream, 'end');
+  const opus = Buffer.from([0xfc, 0x01, 0x02]);
+  // The timestamp wraps between the second and third packets, and a packet is missing before the last.
+  for (const timestamp of [2 ** 32 - 1920, 2 ** 32 - 960, 0, 1920]) {
+    media[0].emit('audio', { userId: '2', packet: opus, timestamp });
+  }
+  viewer.stop();
+  await ended;
+  assert.equal(heard.length, 4);
+  const data = Buffer.concat(chunks);
+  const granules = [];
+  for (let offset = 0; offset < data.length; ) {
+    const count = data[offset + 26];
+    const length =
+      27 + count + [...data.subarray(offset + 27, offset + 27 + count)].reduce((sum, size) => sum + size, 0);
+    const page = Buffer.from(data.subarray(offset, offset + length));
+    const stored = page.readUInt32LE(22);
+    page.writeUInt32LE(0, 22);
+    assert.equal(oggCrc(page), stored);
+    granules.push(Number(page.readBigInt64LE(6)));
+    offset += length;
+  }
+  assert.deepEqual(granules, [0, 0, 960, 1920, 2880, 4800]);
+  assert.equal(new OggOpusReader().push(data).length, 4);
   client.destroy();
 });
 

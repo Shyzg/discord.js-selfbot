@@ -1832,6 +1832,7 @@ declare const h264: AsyncIterable<Buffer>;
   expectType<Promise<StreamViewer>>(client.streams.watch(voiceState, { codecs: ['VP9', 'H264'] }));
   client.streams.goLive(voiceChannel).then(broadcast => {
     expectType<Promise<void>>(broadcast.play(h264));
+    expectType<Promise<void>>(broadcast.play(h264, { audio: h264 }));
     expectType<Promise<void>>(
       broadcast.play([{ data: Buffer.alloc(0), time: 0 }] as unknown as AsyncIterable<StreamInputFrame>),
     );
@@ -1848,6 +1849,12 @@ declare const h264: AsyncIterable<Buffer>;
       expectType<boolean>(frame.keyframe);
     });
     expectType<Readable>(viewer.createVideoStream());
+    expectType<Readable>(viewer.createAudioStream());
+    viewer.on('audio', packet => {
+      expectType<Buffer>(packet.packet);
+      expectType<number>(packet.timestamp);
+    });
+    expectType<number | undefined>(viewer.stats.audioPacketsReceived);
     expectType<StreamViewer>(viewer.stop());
     expectType<string | null>(viewer.voicePrivacyCode);
   });
