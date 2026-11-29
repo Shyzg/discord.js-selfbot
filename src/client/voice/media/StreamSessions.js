@@ -277,7 +277,7 @@ class StreamBroadcast extends StreamSession {
       const frames = reader.push(chunk);
       return codec.input === 'annexb'
         ? frames
-        : frames.map(read => ({ ...read, keyframe: codec.readKeyframe(read.data) }));
+        : frames.map(read => ({ ...read, ...reader.size, keyframe: codec.readKeyframe(read.data) }));
     }
     if (!(chunk?.data instanceof Uint8Array) || !Number.isFinite(chunk.time)) {
       throw new DiscordjsError(ErrorCodes.StreamInputInvalid, 'a Buffer or a { data, time } frame');

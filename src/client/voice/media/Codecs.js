@@ -73,8 +73,9 @@ const VideoCodecs = {
       Vp9.packetize(wire, {
         pictureId: state.pictureId,
         keyframe: frame.keyframe,
-        width: state.width,
-        height: state.height,
+        // The size the input says it has, else the one given to goLive.
+        width: frame.width || state.width,
+        height: frame.height || state.height,
       }),
     depacketize: Vp9.depacketize,
     isFrameStart: Vp9.isFrameStart,

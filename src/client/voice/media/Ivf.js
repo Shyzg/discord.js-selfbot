@@ -26,6 +26,14 @@ class IvfReader {
   }
 
   /**
+   * The width and height of the video, from the stream header
+   * @type {?{ width: number, height: number }}
+   */
+  get size() {
+    return this.header && { width: this.header.width, height: this.header.height };
+  }
+
+  /**
    * Adds bytes of the stream.
    * @param {Buffer} chunk The bytes
    * @returns {Array<{ data: Buffer, time: number }>} The frames completed, with their time in milliseconds

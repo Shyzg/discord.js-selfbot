@@ -140,6 +140,8 @@ class MediaConnection extends EventEmitter {
       framesUndecryptable: 0,
       framesSkipped: 0,
       framesHeld: 0,
+      framesInvalid: 0,
+      packetsIgnored: 0,
       keyframeRequests: 0,
       nacksSent: 0,
       packetsRequested: 0,
@@ -509,7 +511,10 @@ class MediaConnection extends EventEmitter {
     let { header, payload } = packet;
     const entry = this.payloadCodecs.get(header.payloadType);
     // Primary SSRCs carry the media payload types, RTX SSRCs the repair ones.
-    if (!entry || entry.repair !== (repairs !== undefined)) return;
+    if (!entry || entry.repair !== (repairs !== undefined)) {
+      this.stats.packetsIgnored++;
+      return;
+    }
     if (repairs !== undefined) {
       // Padding-only retransmissions probe the bandwidth and carry no media.
       if (payload.length <= 2) {
@@ -637,7 +642,11 @@ class MediaConnection extends EventEmitter {
       height,
       onLayoutFallback: () => this.stats.layoutFallbacks++,
     });
-    if (!payloads.length) return false;
+    // Nothing to send: an empty frame, or AV1 that is not a sequence of OBUs.
+    if (!payloads.length) {
+      this.stats.framesInvalid++;
+      return false;
+    }
     this.pictureId = (this.pictureId + 1) & 0x7fff;
     for (const [index, payload] of payloads.entries()) {
       const marker = index === payloads.length - 1;

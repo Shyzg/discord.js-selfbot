@@ -296,5 +296,14 @@ test('the owner offers only its codec, and a viewer each codec it accepts and no
   const misplaced = rtpHeader({ payloadType: 106, sequence: 2, timestamp: 0, ssrc: 21, marker: true });
   viewer.onUdp(rtp.encryptRtp(misplaced, Buffer.from([0x00, 0x05, 0x90, 0x80, 0x01])));
   assert.equal(viewer.stats.packetsReceived, 0, 'VP8 RTX on the media SSRC was not accepted');
+  assert.equal(viewer.stats.packetsIgnored, 2);
   viewer.destroy();
+
+  // A frame that gives no payloads is counted, not sent.
+  const owner = connect('owner', { video: { width: 128, height: 72, fps: 10, maxBitrate: 1_000_000, codec: 'AV1' } });
+  owner.onSessionDescription({ ...description, dave_protocol_version: 0 });
+  clearInterval(owner.senderReports);
+  assert.equal(owner.sendFrame({ data: Buffer.from([0xff]), keyframe: true }, 0), false, 'not OBUs');
+  assert.deepEqual([owner.stats.framesInvalid, owner.stats.framesSent, owner.udpSent.length], [1, 0, 0]);
+  owner.destroy();
 });

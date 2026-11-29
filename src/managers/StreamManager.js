@@ -54,8 +54,8 @@ class StreamManager extends BaseManager {
    * @typedef {Object} GoLiveOptions
    * @property {number} [width=1280] The width of the video
    * @property {number} [height=720] The height of the video
-   * @property {number} [fps=30] The frame rate of the video: the one an H264 or H265 input must keep, and the highest
-   * for the other codecs, whose input sets its own pace
+   * @property {number} [fps=30] The frame rate of the video. An H264 or H265 byte stream is sent at this rate; an IVF
+   * input or timed frames keep their own pace, and `fps` is only the rate viewers are told to expect
    * @property {number} [maxBitrate=2500000] The highest bitrate of the video, in bits per second
    * @property {string} [codec='H264'] The codec of the input: `H264`, `H265`, `VP8`, `VP9` or `AV1`
    * @property {?string} [preferredRegion=null] The voice region to prefer for the stream

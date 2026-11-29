@@ -3866,6 +3866,8 @@ export interface StreamMediaStats {
   framesUndecryptable?: number;
   framesSkipped?: number;
   framesHeld?: number;
+  framesInvalid?: number;
+  packetsIgnored?: number;
   keyframeRequests?: number;
   nacksSent?: number;
   packetsRequested?: number;
