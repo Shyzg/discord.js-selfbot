@@ -30,7 +30,7 @@ importers:
         specifier: 4.0.0
         version: 4.0.0
       '@snazzah/davey':
-        specifier: ^0.1.9
+        specifier: ^0.1.12
         version: 0.1.12(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)
       discord-api-types:
         specifier: ^0.38.60

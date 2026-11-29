@@ -11,6 +11,7 @@ const { setImmediate: tick } = require('node:timers/promises');
 const { ChannelType } = require('discord-api-types/v10');
 const { Client, Events, GoLiveStream, StreamBroadcast, StreamViewer } = require('../src');
 const H264 = require('../src/client/voice/media/H264');
+const { IvfReader, ivfFrame, ivfHeader } = require('../src/client/voice/media/Ivf');
 const { JitterBuffer } = require('../src/client/voice/media/JitterBuffer');
 const { MediaConnection, VoiceOpcodes } = require('../src/client/voice/media/MediaConnection');
 const {
@@ -291,7 +292,7 @@ test('a stream owner identifies with video, announces stream audio and its layer
   clearInterval(connection.senderReports);
 
   const units = [SPS, PPS, idrSlice(3000)];
-  assert.equal(connection.sendFrame(units, 3000), true);
+  assert.equal(connection.sendFrame({ units }, 3000), true);
   const receiver = new RtpCrypto(Buffer.alloc(32, 7));
   const rtp = connection.udpSent.map(packet => receiver.decryptRtp(packet));
   assert.ok(rtp.every(({ header }) => header.ssrc === 12 && header.payloadType === 101));
@@ -467,12 +468,11 @@ function streamingClient({ ownerStreaming = false } = {}) {
       destroyed: false,
       stats: { framesSent: 0 },
       connect() {
-        setImmediate(() =>
-          connection.emit('ready', { videoCodec: 'H264', audioCodec: 'opus', daveProtocolVersion: 1 }),
-        );
+        const videoCodec = connection.videoCodec ?? options.video?.codec ?? 'H264';
+        setImmediate(() => connection.emit('ready', { videoCodec, audioCodec: 'opus', daveProtocolVersion: 1 }));
       },
-      sendFrame(units, timestamp) {
-        connection.frames.push({ types: units.map(H264.nalType), timestamp });
+      sendFrame(frame, timestamp) {
+        connection.frames.push({ types: frame.units?.map(H264.nalType), frame, timestamp });
         return true;
       },
       destroy() {
@@ -541,7 +541,8 @@ test('goLive checks the voice connection and permission, then opens the stream a
       userId: '1',
       daveGroupId: '899',
       role: 'owner',
-      video: { width: 640, height: 360, fps: 15, maxBitrate: 2_500_000 },
+      video: { width: 640, height: 360, fps: 15, maxBitrate: 2_500_000, codec: 'H264' },
+      codecs: null,
       davey: undefined,
     },
   );
@@ -598,6 +599,121 @@ test('play paces H264 frames by fps, starts at a keyframe, and skips video while
   await broadcast.play(Readable.from([video]));
   assert.equal(frames.length, 3 + 3, 'each input starts again at its keyframe, and nothing is sent while paused');
   broadcast.end();
+  client.destroy();
+});
+
+test('play paces IVF and timed frames by their own time, and refuses what it cannot read or send', async () => {
+  const { client, ops, media, dispatch } = streamingClient();
+  await assert.rejects(client.streams.goLive('11', { codec: 'H266' }), { code: 'InvalidType' });
+  const live = client.streams.goLive('11', { fps: 50, codec: 'VP8' });
+  await tick();
+  dispatch('STREAM_CREATE', created('guild:10:11:1'));
+  dispatch('STREAM_SERVER_UPDATE', server('guild:10:11:1'));
+  const broadcast = await live;
+  assert.equal(media[0].options.video.codec, 'VP8');
+  // A VP8 keyframe has bit 0 of its first byte clear.
+  const key = Buffer.from([0x50, 0x01, 0x00, 0x9d, 0x01, 0x2a]);
+  const delta = Buffer.from([0x51, 0x01, 0x00]);
+  // A millisecond time base and frames 5, 20 and 5 ms apart: the frame rate varies.
+  const header = ivfHeader('VP8');
+  header.writeUInt32LE(1000, 16);
+  const ivf = Buffer.concat([header, ivfFrame(delta, 0), ivfFrame(key, 5), ivfFrame(delta, 25), ivfFrame(delta, 30)]);
+  await broadcast.play(Readable.from([ivf.subarray(0, 20), ivf.subarray(20, 50), ivf.subarray(50)]));
+  const sent = media[0].frames;
+  const gaps = () => sent.slice(1).map((frame, index) => (frame.timestamp - sent[index].timestamp) >>> 0);
+  assert.deepEqual(
+    sent.map(({ frame }) => [frame.keyframe, frame.data.length]),
+    [
+      [true, 6],
+      [false, 3],
+      [false, 3],
+    ],
+    'the leading delta frame is skipped',
+  );
+  assert.deepEqual(gaps(), [1800, 450], '20 and 5 ms on the 90 kHz clock');
+  // Timed frames: the next input starts one frame (at 50 fps) after the last one.
+  await broadcast.play(
+    Readable.from([
+      { data: key, time: 7_000 },
+      { data: new Uint8Array(delta), time: 7_040 },
+    ]),
+  );
+  assert.deepEqual(gaps().slice(2), [1800, 3600]);
+  await assert.rejects(broadcast.play(Readable.from([annexB([SPS, PPS, idrSlice(100)])])), {
+    code: 'StreamInputInvalid',
+  });
+  await assert.rejects(broadcast.play(Readable.from([{ data: 'a frame', time: 0 }])), { code: 'StreamInputInvalid' });
+  assert.equal(broadcast.playing, false);
+  broadcast.end();
+  ops.length = 0;
+
+  // An H264 timed frame is a whole access unit.
+  const h264 = client.streams.goLive('11', { codec: 'H264' });
+  await tick();
+  dispatch('STREAM_CREATE', created('guild:10:11:1'));
+  dispatch('STREAM_SERVER_UPDATE', server('guild:10:11:1'));
+  const second = await h264;
+  await second.play(Readable.from([{ data: annexB([SPS, PPS, idrSlice(50)], [0, 0, 1]), time: 0 }]));
+  assert.deepEqual(media[1].frames[0].types, [7, 8, 5]);
+  second.end();
+
+  // The server wants another codec than the input's.
+  const create = client.streams._createConnection;
+  client.streams._createConnection = options => Object.assign(create(options), { videoCodec: 'H264' });
+  const mismatch = client.streams.goLive('11', { codec: 'VP9' });
+  await tick();
+  dispatch('STREAM_CREATE', created('guild:10:11:1'));
+  dispatch('STREAM_SERVER_UPDATE', server('guild:10:11:1'));
+  await assert.rejects(mismatch, {
+    code: 'StreamCodecUnsupported',
+    message: 'The stream server asked for H264 video, but the broadcast sends VP9.',
+  });
+  client.destroy();
+});
+
+test('a viewer’s video stream is Annex-B for H264 and H265, IVF for the others, and ends with the codec', async () => {
+  const { client, media, dispatch } = streamingClient({ ownerStreaming: true });
+  await assert.rejects(client.streams.watch('guild:10:11:2', { codecs: ['H264', 'MPEG2'] }), { code: 'InvalidType' });
+  await assert.rejects(client.streams.watch('guild:10:11:2', { codecs: [] }), { code: 'InvalidType' });
+  const watching = client.streams.watch('guild:10:11:2', { codecs: ['VP9', 'VP9', 'H264'] });
+  await tick();
+  dispatch('STREAM_CREATE', created('guild:10:11:2'));
+  dispatch('STREAM_SERVER_UPDATE', server('guild:10:11:2'));
+  const viewer = await watching;
+  assert.deepEqual(media[0].options.codecs, ['VP9', 'H264']);
+  const emit = (codec, frame, timestamp) =>
+    media[0].emit('frame', { userId: '2', codec, frame: Buffer.from(frame), keyframe: true, timestamp });
+  const collect = stream => {
+    const chunks = [];
+    stream.on('data', chunk => chunks.push(chunk));
+    return EventEmitter.once(stream, 'end').then(() => Buffer.concat(chunks));
+  };
+
+  const ivf = collect(viewer.createVideoStream());
+  // The RTP timestamp wraps between the two frames, 9000 ticks (100 ms) apart.
+  emit('VP9', [1, 2, 3], 2 ** 32 - 5000);
+  emit('VP9', [4, 5], 4000);
+  emit('H264', [0, 0, 0, 1, 0x65, 0x88], 8000);
+  assert.deepEqual(
+    new IvfReader('VP9').push(await ivf).map(frame => [[...frame.data], frame.time]),
+    [
+      [[1, 2, 3], 0],
+      [[4, 5], 100],
+    ],
+  );
+
+  const annexb = collect(viewer.createVideoStream());
+  emit('H264', [0, 0, 0, 1, 0x65, 0x88], 9000);
+  emit('H264', [0, 0, 0, 1, 0x41, 0x9a], 12_000);
+  viewer.stop();
+  assert.deepEqual([...(await annexb)], [0, 0, 0, 1, 0x65, 0x88, 0, 0, 0, 1, 0x41, 0x9a]);
+  assert.equal(viewer.listenerCount('frame'), 0, 'the streams let go of the viewer');
+  const late = viewer.createVideoStream();
+  assert.equal(
+    late.readableEnded || (await collect(late)).length === 0,
+    true,
+    'a stopped viewer gives an empty stream',
+  );
   client.destroy();
 });
 
@@ -726,10 +842,10 @@ test('before the stream group is ready, encrypted video is neither shown nor sen
   sender.onSessionDescription(description);
   clearInterval(sender.senderReports);
   sender.dave.session.ready = false;
-  assert.equal(sender.sendFrame(keyframe, 0), false);
+  assert.equal(sender.sendFrame({ units: keyframe }, 0), false);
   assert.deepEqual([sender.udpSent.length, sender.stats.framesHeld], [0, 1]);
   sender.dave.session.ready = true;
-  assert.equal(sender.sendFrame(keyframe, 0), true);
+  assert.equal(sender.sendFrame({ units: keyframe }, 0), true);
   sender.destroy();
 });
 

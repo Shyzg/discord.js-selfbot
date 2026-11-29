@@ -69,7 +69,7 @@
     "typescript": "^6.0.3"
   },
   "peerDependencies": {
-    "@snazzah/davey": "^0.1.9"
+    "@snazzah/davey": "^0.1.12"
   },
   "peerDependenciesMeta": {
     "@snazzah/davey": {

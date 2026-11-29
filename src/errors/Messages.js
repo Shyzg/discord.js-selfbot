@@ -60,10 +60,11 @@ const Messages = {
   [DjsErrorCodes.StreamRefused]: reason => `Discord did not open the stream (${reason}).`,
   [DjsErrorCodes.StreamTimeout]: 'Discord did not open the stream in time.',
   [DjsErrorCodes.StreamConnectionFailed]: reason => `The stream's media connection closed (${reason}).`,
-  [DjsErrorCodes.StreamCodecUnsupported]: codec =>
-    `The stream server asked for ${codec} video, but only H264 is supported.`,
+  [DjsErrorCodes.StreamCodecUnsupported]: (codec, sent) =>
+    `The stream server asked for ${codec} video, but the broadcast sends ${sent}.`,
   [DjsErrorCodes.StreamAlreadyPlaying]: 'This broadcast is already playing an input.',
   [DjsErrorCodes.StreamEnded]: 'This stream session has ended.',
+  [DjsErrorCodes.StreamInputInvalid]: expected => `The input is not ${expected}.`,
 
   [DjsErrorCodes.BanResolveId]: (ban = false) => `Couldn't resolve the user id to ${ban ? 'ban' : 'unban'}.`,
   [DjsErrorCodes.FetchBanResolveId]: "Couldn't resolve the user id to fetch the ban.",

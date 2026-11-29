@@ -9,7 +9,6 @@ const NalType = { NonIdr: 1, Idr: 5, Sei: 6, Sps: 7, Pps: 8, Aud: 9, Filler: 12,
 const MAX_PAYLOAD = 1100;
 
 const nalType = unit => unit[0] & 0x1f;
-const isVcl = unit => nalType(unit) === NalType.NonIdr || nalType(unit) === NalType.Idr;
 
 /**
  * Joins NAL units into an Annex-B frame with 4-byte start codes, the form the receiving side rebuilds (and the form
@@ -64,12 +63,46 @@ function splitByLayout(encrypted, units) {
   return result;
 }
 
+// How H264 and H265 Annex-B streams split into frames: NAL unit type, slices, frame starts, units not sent, keyframes.
+const AnnexBRules = {
+  H264: {
+    type: unit => unit[0] & 0x1f,
+    isVcl: type => type === NalType.NonIdr || type === NalType.Idr,
+    // A delimiter, parameter sets or SEI after a slice, or a slice whose first_mb_in_slice is 0 (Exp-Golomb 0 is a
+    // single 1 bit).
+    startsFrame: (unit, type) =>
+      type === NalType.Aud ||
+      type === NalType.Sei ||
+      type === NalType.Sps ||
+      type === NalType.Pps ||
+      ((type === NalType.NonIdr || type === NalType.Idr) && unit.length > 1 && (unit[1] & 0x80) !== 0),
+    dropped: type => type === NalType.Aud || type === NalType.Filler,
+    isKeyframe: type => type === NalType.Idr,
+  },
+  H265: {
+    type: unit => (unit[0] >> 1) & 0x3f,
+    isVcl: type => type <= 31,
+    // A delimiter (35), VPS, SPS or PPS (32 to 34) or a prefix SEI (39) after a slice, or a slice with
+    // first_slice_segment_in_pic_flag set (the first bit after the two-byte header).
+    startsFrame: (unit, type) =>
+      (type >= 32 && type <= 35) || type === 39 || (type <= 31 && unit.length > 2 && (unit[2] & 0x80) !== 0),
+    dropped: type => type === 35 || type === 38,
+    // IRAP pictures: BLA, IDR and CRA.
+    isKeyframe: type => type >= 16 && type <= 23,
+  },
+};
+
 /**
- * Splits an H264 Annex-B byte stream (as written by `ffmpeg -f h264`) into access units, one per frame.
+ * Splits an H264 or H265 Annex-B byte stream (as written by `ffmpeg -f h264` or `-f hevc`) into access units, one
+ * per frame.
  * @private
  */
 class AccessUnitReader {
-  constructor() {
+  /**
+   * @param {string} [codec='H264'] `H264` or `H265`
+   */
+  constructor(codec = 'H264') {
+    this.rules = AnnexBRules[codec];
     this.data = Buffer.alloc(0);
     this.scanFrom = 0;
     this.nalStart = -1;
@@ -119,24 +152,20 @@ class AccessUnitReader {
 
   addUnit(unit, frames) {
     if (!unit.length) return;
-    const type = nalType(unit);
-    // A new frame starts at a delimiter, at parameter sets or SEI after a slice, or at a slice whose
-    // first_mb_in_slice is 0 (an Exp-Golomb 0 is a single 1 bit).
-    const startsFrame =
-      type === NalType.Aud ||
-      type === NalType.Sei ||
-      type === NalType.Sps ||
-      type === NalType.Pps ||
-      (isVcl(unit) && unit.length > 1 && (unit[1] & 0x80) !== 0);
-    if (startsFrame && this.hasVcl) this.flush(frames);
-    if (type === NalType.Aud || type === NalType.Filler) return;
+    const { rules } = this;
+    const type = rules.type(unit);
+    if (rules.startsFrame(unit, type) && this.hasVcl) this.flush(frames);
+    if (rules.dropped(type)) return;
     this.units.push(unit);
-    if (isVcl(unit)) this.hasVcl = true;
+    if (rules.isVcl(type)) this.hasVcl = true;
   }
 
   flush(frames) {
     if (this.hasVcl) {
-      frames.push({ units: this.units, keyframe: this.units.some(unit => nalType(unit) === NalType.Idr) });
+      frames.push({
+        units: this.units,
+        keyframe: this.units.some(unit => this.rules.isKeyframe(this.rules.type(unit))),
+      });
     }
     this.units = [];
     this.hasVcl = false;
@@ -227,8 +256,23 @@ function depacketize(payloads) {
   return Buffer.concat(parts);
 }
 
+/**
+ * Reads one access unit given whole (a timed frame), with 3- or 4-byte start codes.
+ * @param {Buffer} data The access unit, as Annex-B
+ * @param {string} [codec='H264'] `H264` or `H265`
+ * @returns {{ units: Buffer[], keyframe: boolean }}
+ * @private
+ */
+function readAccessUnit(data, codec = 'H264') {
+  const reader = new AccessUnitReader(codec);
+  const frames = [...reader.push(data), ...reader.end()];
+  return { units: frames.flatMap(frame => frame.units), keyframe: frames.some(frame => frame.keyframe) };
+}
+
 module.exports = {
   AccessUnitReader,
+  AnnexBRules,
+  readAccessUnit,
   MAX_PAYLOAD,
   NalType,
   depacketize,

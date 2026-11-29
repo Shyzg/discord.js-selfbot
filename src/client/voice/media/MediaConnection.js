@@ -7,16 +7,7 @@ const EventEmitter = require('node:events');
 const { isIPv4 } = require('node:net');
 const { clearInterval, clearTimeout, setInterval, setTimeout } = require('node:timers');
 const { DaveSession, loadDavey } = require('./Dave');
-const {
-  NalType,
-  depacketize,
-  isFrameStart,
-  nalType,
-  packetize,
-  splitAnnexB,
-  splitByLayout,
-  toAnnexB,
-} = require('./H264');
+const { DEFAULT_VIEWER_CODECS, VideoCodecs, codecList } = require('./Codecs');
 const { JitterBuffer } = require('./JitterBuffer');
 const {
   RtpCrypto,
@@ -41,6 +32,7 @@ const VoiceOpcodes = {
   ClientsConnect: 11,
   Video: 12,
   ClientDisconnect: 13,
+  SessionUpdate: 14,
   MediaSinkWants: 15,
   DavePrepareTransition: 21,
   DaveExecuteTransition: 22,
@@ -56,9 +48,6 @@ const VoiceOpcodes = {
 };
 
 const ENCRYPTION_MODE = 'aead_aes256_gcm_rtpsize';
-const OPUS_PAYLOAD_TYPE = 120;
-const H264_PAYLOAD_TYPE = 101;
-const H264_RTX_PAYLOAD_TYPE = 102;
 const VIDEO_CLOCK_RATE = 90_000;
 const KEEP_ALIVE_INTERVAL = 5_000;
 const SENDER_REPORT_INTERVAL = 5_000;
@@ -73,22 +62,10 @@ const DISCOVERY_TIMEOUT = 10_000;
 const SpeakingFlags = { None: 0, Soundshare: 1 << 1 };
 // What the official client offers on a stream connection: one screen layer at full quality.
 const STREAM_LAYERS = [{ type: 'screen', rid: '100', quality: 100 }];
-const CODECS = [
-  { name: 'opus', type: 'audio', priority: 1000, payload_type: OPUS_PAYLOAD_TYPE },
-  {
-    name: 'H264',
-    type: 'video',
-    priority: 1000,
-    payload_type: H264_PAYLOAD_TYPE,
-    rtx_payload_type: H264_RTX_PAYLOAD_TYPE,
-    encode: true,
-    decode: true,
-  },
-];
-
 /**
  * A media connection to one RTC server: its voice gateway WebSocket, the UDP transport and the end-to-end encrypted
- * (DAVE) group. The owner of a stream sends H264 frames over it and a viewer receives them.
+ * (DAVE) group. The owner of a stream sends video frames over it in one codec, and a viewer receives them in any
+ * codec it accepts.
  * @private
  */
 class MediaConnection extends EventEmitter {
@@ -101,7 +78,8 @@ class MediaConnection extends EventEmitter {
    * @param {string} options.userId The client user's id
    * @param {string} options.daveGroupId The id of the DAVE (MLS) group
    * @param {'owner'|'viewer'} options.role Whether this connection sends or receives the stream
-   * @param {Object} [options.video] For the owner: `width`, `height`, `fps` and `maxBitrate`
+   * @param {Object} [options.video] For the owner: `width`, `height`, `fps`, `maxBitrate` and `codec`
+   * @param {string[]} [options.codecs] For a viewer: the codecs it accepts, most wanted first
    * @param {Object} [options.davey] The `@snazzah/davey` module
    */
   constructor(options) {
@@ -133,6 +111,16 @@ class MediaConnection extends EventEmitter {
     // Recently sent video packets (owner), by sequence number, for retransmission.
     this.history = new Map();
     this.rtxSequence = crypto.randomInt(0, 2 ** 16);
+    // The owner sends one codec; a viewer takes any codec it accepts, told apart by payload type.
+    this.codec = VideoCodecs[options.video?.codec ?? 'H264'];
+    this.acceptedCodecs = options.codecs ?? DEFAULT_VIEWER_CODECS;
+    this.payloadCodecs = new Map(
+      this.acceptedCodecs.flatMap(name => [
+        [VideoCodecs[name].payloadType, { codec: VideoCodecs[name], repair: false }],
+        [VideoCodecs[name].rtxPayloadType, { codec: VideoCodecs[name], repair: true }],
+      ]),
+    );
+    this.pictureId = crypto.randomInt(0, 0x8000);
     this.receivePoll = null;
     // SSRCs whose next frame must be a keyframe: at the start, and after a lost or undecryptable frame.
     this.awaitingKeyframe = new Set();
@@ -152,6 +140,8 @@ class MediaConnection extends EventEmitter {
       framesUndecryptable: 0,
       framesSkipped: 0,
       framesHeld: 0,
+      framesInvalid: 0,
+      packetsIgnored: 0,
       keyframeRequests: 0,
       nacksSent: 0,
       packetsRequested: 0,
@@ -306,7 +296,8 @@ class MediaConnection extends EventEmitter {
         this.send(VoiceOpcodes.SelectProtocol, {
           protocol: 'udp',
           data: { address: local.ip, port: local.port, mode: ENCRYPTION_MODE },
-          codecs: CODECS,
+          codecs:
+            this.options.role === 'owner' ? codecList([this.codec.name], true) : codecList(this.acceptedCodecs, false),
           rtc_connection_id: crypto.randomUUID(),
         }),
       error => this.fail(error),
@@ -487,7 +478,7 @@ class MediaConnection extends EventEmitter {
     if (now - sent.resentAt < RETRANSMIT_INTERVAL) return;
     sent.resentAt = now;
     const header = rtpHeader({
-      payloadType: H264_RTX_PAYLOAD_TYPE,
+      payloadType: this.codec.rtxPayloadType,
       sequence: this.rtxSequence,
       timestamp: sent.timestamp,
       ssrc: this.rtxSsrc,
@@ -512,10 +503,13 @@ class MediaConnection extends EventEmitter {
     const packet = this.crypto.decryptRtp(message);
     if (!packet) return;
     let { header, payload } = packet;
-    if (repairs === undefined) {
-      if (header.payloadType !== H264_PAYLOAD_TYPE) return;
-    } else {
-      if (header.payloadType !== H264_RTX_PAYLOAD_TYPE) return;
+    const entry = this.payloadCodecs.get(header.payloadType);
+    // Primary SSRCs carry the media payload types, RTX SSRCs the repair ones.
+    if (!entry || entry.repair !== (repairs !== undefined)) {
+      this.stats.packetsIgnored++;
+      return;
+    }
+    if (repairs !== undefined) {
       // Padding-only retransmissions probe the bandwidth and carry no media.
       if (payload.length <= 2) {
         this.stats.rtxPadding++;
@@ -527,8 +521,9 @@ class MediaConnection extends EventEmitter {
     }
     this.stats.packetsReceived++;
     let buffer = this.jitterBuffers.get(primary);
-    if (!buffer) {
-      buffer = new JitterBuffer({ isFrameStart });
+    if (buffer?.codec !== entry.codec) {
+      buffer = new JitterBuffer({ isFrameStart: entry.codec.isFrameStart });
+      buffer.codec = entry.codec;
       this.jitterBuffers.set(primary, buffer);
       this.awaitingKeyframe.add(primary);
       // A viewer that joins a running stream only gets a keyframe by asking for one.
@@ -560,11 +555,11 @@ class MediaConnection extends EventEmitter {
     }
     this.stats.rtxRecovered = recovered;
     this.stats.packetsLate = late;
-    for (const frame of frames) this.onFrame(ssrc, userId, frame);
+    for (const frame of frames) this.onFrame(ssrc, userId, frame, buffer.codec);
   }
 
-  onFrame(ssrc, userId, { timestamp, payloads }) {
-    const assembled = depacketize(payloads);
+  onFrame(ssrc, userId, { timestamp, payloads }, codec) {
+    const assembled = codec.depacketize(payloads);
     if (!assembled) {
       this.stats.framesLost++;
       this.awaitingKeyframe.add(ssrc);
@@ -578,7 +573,7 @@ class MediaConnection extends EventEmitter {
       return;
     }
     this.stats.framesReceived++;
-    const keyframe = splitAnnexB(frame).some(unit => nalType(unit) === NalType.Idr);
+    const keyframe = codec.isKeyframe(frame, payloads);
     // Frames that refer to a frame this viewer never got would only decode as artefacts.
     if (this.awaitingKeyframe.has(ssrc)) {
       if (!keyframe) {
@@ -588,7 +583,7 @@ class MediaConnection extends EventEmitter {
       }
       this.awaitingKeyframe.delete(ssrc);
     }
-    this.emit('frame', { userId, frame, keyframe, timestamp });
+    this.emit('frame', { userId, codec: codec.name, frame: codec.output(frame), keyframe, timestamp });
   }
 
   /**
@@ -615,33 +610,42 @@ class MediaConnection extends EventEmitter {
   }
 
   /**
-   * Sends one H264 frame (owner only).
-   * @param {Buffer[]} units The NAL units of the frame
+   * Sends one video frame (owner only).
+   * @param {Object} frame The frame: `units` (its NAL units) for H264 and H265, `data` for the other codecs, and
+   * `keyframe`
    * @param {number} timestamp The RTP timestamp, on the 90 kHz video clock
    * @returns {boolean} Whether the frame was sent
    */
-  sendFrame(units, timestamp) {
+  sendFrame(frame, timestamp) {
     if (!this.ready || this.closed || this.options.role !== 'owner') return false;
     // Never send video in the clear on an end-to-end encrypted stream: hold it until the group is ready.
     if (this.dave && this.dave.protocolVersion > 0 && !this.dave.ready) {
       this.stats.framesHeld++;
       return false;
     }
-    let wireUnits = units;
+    const plain = this.codec.plain(frame);
+    let wire = plain;
     if (this.dave?.ready) {
-      const encrypted = this.dave.encrypt(this.davey.MediaType.VIDEO, this.davey.Codec.H264, toAnnexB(units));
-      wireUnits = splitByLayout(encrypted, units);
-      if (!wireUnits) {
-        this.stats.layoutFallbacks++;
-        wireUnits = splitAnnexB(encrypted);
-      }
+      wire = this.dave.encrypt(this.davey.MediaType.VIDEO, this.davey.Codec[this.codec.name], plain);
       this.stats.framesEncrypted++;
     }
-    const payloads = packetize(wireUnits);
+    const { width, height } = this.options.video;
+    const payloads = this.codec.packetize(wire, frame, {
+      pictureId: this.pictureId,
+      width,
+      height,
+      onLayoutFallback: () => this.stats.layoutFallbacks++,
+    });
+    // Nothing to send: an empty frame, or AV1 that is not a sequence of OBUs.
+    if (!payloads.length) {
+      this.stats.framesInvalid++;
+      return false;
+    }
+    this.pictureId = (this.pictureId + 1) & 0x7fff;
     for (const [index, payload] of payloads.entries()) {
       const marker = index === payloads.length - 1;
       const header = rtpHeader({
-        payloadType: H264_PAYLOAD_TYPE,
+        payloadType: this.codec.payloadType,
         sequence: this.sequence,
         timestamp,
         ssrc: this.videoSsrc,
@@ -721,4 +725,4 @@ class MediaConnection extends EventEmitter {
   }
 }
 
-module.exports = { CODECS, H264_PAYLOAD_TYPE, H264_RTX_PAYLOAD_TYPE, MediaConnection, VIDEO_CLOCK_RATE, VoiceOpcodes };
+module.exports = { MediaConnection, VIDEO_CLOCK_RATE, VoiceOpcodes };
