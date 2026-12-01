@@ -148,13 +148,18 @@ class WebSocketManager extends EventEmitter {
   async connect() {
     const invalidToken = new DiscordjsError(ErrorCodes.TokenInvalid);
     const { ws } = this.client.options;
-    if (this._ws && this._ws.token !== this.client.token) {
+    if (this._ws) {
       this.client.voice.destroy();
       await this.destroy();
       this.client._clearAccountState();
     }
     // A previous destroy() must not leave this new session marked as destroyed
     this.destroyed = false;
+    if (!ws.presence) {
+      ws.presence = Object.keys(this.client.options.presence).length
+        ? this.client.presence._parse(this.client.options.presence)
+        : { activities: [], status: 'unknown', since: 0, afk: false };
+    }
     if (!this._ws) {
       const wsOptions = {
         // User accounts send no intents (undefined is dropped from the IDENTIFY by JSON.stringify).
@@ -224,30 +229,42 @@ class WebSocketManager extends EventEmitter {
    * @private
    */
   attachEvents() {
-    this._ws.on(WSWebSocketShardEvents.Debug, (message, shardId) => this.debug([message], shardId));
-    this._ws.on(WSWebSocketShardEvents.Dispatch, (data, shardId) => {
+    const ws = this._ws;
+    const isStale = () => this.destroyed || this._ws !== ws;
+
+    ws.on(WSWebSocketShardEvents.Debug, (message, shardId) => {
+      if (isStale()) return;
+      this.debug([message], shardId);
+    });
+    ws.on(WSWebSocketShardEvents.Dispatch, (data, shardId) => {
+      if (isStale()) return;
       this.client.emit(Events.Raw, data, shardId);
       this.emit(data.t, data.d, shardId);
       const shard = this.shards.get(shardId);
+      if (!shard) return;
       this.handlePacket(data, shard);
       if (shard.status === Status.WaitingForGuilds && WaitingForGuildEvents.includes(data.t)) {
         shard.gotGuild(data.d.id);
       }
     });
 
-    this._ws.on(WSWebSocketShardEvents.Ready, (data, shardId) => {
-      this.shards.get(shardId).onReadyPacket(data);
+    ws.on(WSWebSocketShardEvents.Ready, (data, shardId) => {
+      if (isStale()) return;
+      this.shards.get(shardId)?.onReadyPacket(data);
     });
 
-    this._ws.on(WSWebSocketShardEvents.Closed, (code, shardId) => {
+    ws.on(WSWebSocketShardEvents.Closed, (code, shardId) => {
+      if (isStale()) return;
       const shard = this.shards.get(shardId);
-      shard.emit(WebSocketShardEvents.Close, { code, reason: reasonIsDeprecated, wasClean: true });
-      if (this.destroyed) {
-        shard.status = Status.Disconnected;
-        return;
+      if (!shard) return;
+      if (shard.readyTimeout) {
+        clearTimeout(shard.readyTimeout);
+        shard.readyTimeout = null;
       }
+      shard.emit(WebSocketShardEvents.Close, { code, reason: reasonIsDeprecated, wasClean: true });
       if (UNRECOVERABLE_CLOSE_CODES.includes(code)) {
         shard.status = Status.Disconnected;
+        this.status = Status.Disconnected;
         /**
          * Emitted when a shard's WebSocket disconnects and will no longer reconnect.
          * @event Client#shardDisconnect
@@ -263,7 +280,7 @@ class WebSocketManager extends EventEmitter {
         return;
       }
 
-      this.shards.get(shardId).status = Status.Connecting;
+      shard.status = Status.Connecting;
       /**
        * Emitted when a shard is attempting to reconnect or re-identify.
        * @event Client#shardReconnecting
@@ -271,8 +288,10 @@ class WebSocketManager extends EventEmitter {
        */
       this.client.emit(Events.ShardReconnecting, shardId);
     });
-    this._ws.on(WSWebSocketShardEvents.Hello, shardId => {
+    ws.on(WSWebSocketShardEvents.Hello, shardId => {
+      if (isStale()) return;
       const shard = this.shards.get(shardId);
+      if (!shard) return;
       if (shard.sessionInfo) {
         shard.closeSequence = shard.sessionInfo.sequence;
         shard.status = Status.Resuming;
@@ -281,8 +300,10 @@ class WebSocketManager extends EventEmitter {
       }
     });
 
-    this._ws.on(WSWebSocketShardEvents.Resumed, shardId => {
+    ws.on(WSWebSocketShardEvents.Resumed, shardId => {
+      if (isStale()) return;
       const shard = this.shards.get(shardId);
+      if (!shard) return;
       shard.status = Status.Ready;
       /**
        * Emitted when the shard resumes successfully
@@ -291,14 +312,17 @@ class WebSocketManager extends EventEmitter {
       shard.emit(WebSocketShardEvents.Resumed);
     });
 
-    this._ws.on(WSWebSocketShardEvents.HeartbeatComplete, ({ heartbeatAt, latency }, shardId) => {
+    ws.on(WSWebSocketShardEvents.HeartbeatComplete, ({ heartbeatAt, latency }, shardId) => {
+      if (isStale()) return;
       this.debug([`Heartbeat acknowledged, latency of ${latency}ms.`], shardId);
       const shard = this.shards.get(shardId);
+      if (!shard) return;
       shard.lastPingTimestamp = heartbeatAt;
       shard.ping = latency;
     });
 
     const onError = (error, shardId) => {
+      if (isStale()) return;
       /**
        * Emitted whenever a shard's WebSocket encounters a connection error.
        * @event Client#shardError
@@ -307,9 +331,9 @@ class WebSocketManager extends EventEmitter {
        */
       this.client.emit(Events.ShardError, error, shardId);
     };
-    this._ws.on(WSWebSocketShardEvents.Error, onError);
+    ws.on(WSWebSocketShardEvents.Error, onError);
     // @discordjs/ws v2 reports WebSocket connection errors as SocketError instead of Error
-    this._ws.on(WSWebSocketShardEvents.SocketError, onError);
+    ws.on(WSWebSocketShardEvents.SocketError, onError);
   }
 
   /**
@@ -335,9 +359,11 @@ class WebSocketManager extends EventEmitter {
     // TODO: Make a util for getting a stack
     this.debug([Object.assign(new Error(), { name: 'Manager was destroyed:' }).stack]);
     this.destroyed = true;
-    await this._ws?.destroy({ code: CloseCodes.Normal, reason: 'Manager was destroyed' });
-    // Release the gateway manager, token, and stale session state so a later login() starts cleanly
+    const ws = this._ws;
     this._ws = null;
+    ws?.removeAllListeners();
+    await ws?.destroy({ code: CloseCodes.Normal, reason: 'Manager was destroyed' });
+    // Release the gateway manager, token, and stale session state so a later login() starts cleanly
     this.status = Status.Idle;
     this.packetQueue.length = 0;
     this._drainingPacketQueue = false;

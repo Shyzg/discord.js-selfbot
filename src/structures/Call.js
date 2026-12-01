@@ -122,6 +122,9 @@ class Call extends Base {
 
   _recipientIds(recipients) {
     if (recipients === undefined) return undefined;
+    if (!Array.isArray(recipients)) {
+      throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'recipients', 'UserResolvable[]');
+    }
     return recipients.map(recipient => {
       const id = this.client.users.resolveId(recipient);
       if (!id) throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'recipients', 'UserResolvable[]');

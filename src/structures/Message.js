@@ -338,7 +338,7 @@ class Message extends Base {
     if (this.member && data.member) {
       this.member._patch(data.member);
     } else if (data.member && this.guild && this.author) {
-      this.guild.members._add(Object.assign(data.member, { user: this.author }));
+      this.guild.members._add({ ...data.member, user: data.author ?? this.author });
     }
 
     if ('flags' in data) {
@@ -383,7 +383,11 @@ class Message extends Base {
     }
 
     if (data.referenced_message) {
-      this.channel?.messages._add({ guild_id: data.message_reference?.guild_id, ...data.referenced_message });
+      const targetChannel =
+        data.referenced_message.channel_id && data.referenced_message.channel_id !== this.channelId
+          ? this.client.channels.cache.get(data.referenced_message.channel_id)
+          : this.channel;
+      targetChannel?.messages._add({ guild_id: data.message_reference?.guild_id, ...data.referenced_message });
     }
 
     if (data.interaction_metadata) {
@@ -931,7 +935,9 @@ class Message extends Base {
    */
   forward(channel) {
     const resolvedChannel = this.client.channels.resolve(channel);
-    if (!resolvedChannel) throw new DiscordjsError(ErrorCodes.InvalidType, 'channel', 'TextBasedChannelResolvable');
+    if (!resolvedChannel?.isSendable()) {
+      throw new DiscordjsError(ErrorCodes.InvalidType, 'channel', 'TextBasedChannelResolvable');
+    }
     return resolvedChannel.send({
       forward: {
         message: this.id,

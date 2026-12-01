@@ -43,7 +43,7 @@ function flatten(obj, ...props) {
     // If the valueOf is a Collection, use its array of keys
     else if (valueOf instanceof Collection) out[newProp] = Array.from(valueOf.keys());
     // If it's an array, call toJSON function on each element if present, otherwise flatten each element
-    else if (Array.isArray(element)) out[newProp] = element.map(elm => elm.toJSON?.() ?? flatten(elm));
+    else if (Array.isArray(element)) out[newProp] = element.map(elm => elm?.toJSON?.() ?? flatten(elm));
     // If it's an object with a primitive `valueOf`, use that value
     else if (typeof valueOf !== 'object') out[newProp] = valueOf;
     // If it's an object with a toJSON function, use the return value of it
@@ -74,7 +74,13 @@ function flatten(obj, ...props) {
  * @returns {?PartialEmoji}
  */
 function parseEmoji(text) {
-  if (text.includes('%')) text = decodeURIComponent(text);
+  if (text.includes('%')) {
+    try {
+      text = decodeURIComponent(text);
+    } catch {
+      // Not a valid percent-encoded string; keep as-is.
+    }
+  }
   if (!text.includes(':')) return { animated: false, name: text, id: undefined };
   const match = text.match(/<?(?:(a):)?(\w{2,32}):(\d{17,19})?>?/);
   return match && { animated: Boolean(match[1]), name: match[2], id: match[3] };
@@ -147,6 +153,7 @@ function getSortableGroupTypes(type) {
  */
 function moveElementInArray(array, element, newIndex, offset = false) {
   const index = array.indexOf(element);
+  if (index === -1) return -1;
   newIndex = (offset ? index : 0) + newIndex;
   if (newIndex > -1 && newIndex < array.length) {
     const removedElement = array.splice(index, 1)[0];
@@ -286,8 +293,9 @@ async function setPosition(item, position, relative, sorted, client, route, reas
  * @private
  */
 function basename(path, ext) {
-  const res = parse(path);
-  return ext && res.ext.startsWith(ext) ? res.name : res.base.split('?')[0];
+  const clean = path.split(/[?#]/, 1)[0];
+  const res = parse(clean);
+  return ext && res.ext.startsWith(ext) ? res.name : res.base;
 }
 
 /**
@@ -322,7 +330,7 @@ function cleanContent(str, channel) {
         }
         case '#': {
           const mentionedChannel = channel.client.channels.cache.get(id);
-          return mentionedChannel ? `#${mentionedChannel.name}` : match;
+          return mentionedChannel?.name ? `#${mentionedChannel.name}` : match;
         }
         default: {
           return match;

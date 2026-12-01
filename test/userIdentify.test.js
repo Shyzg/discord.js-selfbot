@@ -10,7 +10,6 @@ const { Client } = require('../src');
 const ClientUser = require('../src/structures/ClientUser');
 const { applyUserIdentify, CAPABILITIES, createUserProperties } = require('../src/util/UserProperties');
 const {
-  isUserIdentify,
   patchUserIdentify,
   registerUserClient,
   TOO_MANY_SESSIONS_CLOSE_CODE,
@@ -53,17 +52,19 @@ test('applyUserIdentify rewrites the IDENTIFY to match the web client', () => {
   assert.equal(d.properties.browser, 'Chrome'); // untouched
 });
 
-test('isUserIdentify fires only for a user-mode IDENTIFY', () => {
-  const identify = { op: GatewayOpcodes.Identify, d: {} };
-  // user mode: no intents, web-client properties present
-  assert.equal(isUserIdentify(identify, { intents: undefined, identifyProperties: { browser: 'Chrome' } }), true);
-  // bot mode: intents set, no identifyProperties
-  assert.equal(isUserIdentify(identify, { intents: 0, identifyProperties: undefined }), false);
-  // not an IDENTIFY
-  assert.equal(
-    isUserIdentify({ op: GatewayOpcodes.Heartbeat, d: {} }, { intents: undefined, identifyProperties: {} }),
-    false,
+test('patchUserIdentify leaves bot shards and non-IDENTIFY payloads untouched', async () => {
+  patchUserIdentify();
+  const botShard = new WebSocketShard(
+    { options: { token: 'BOT', intents: 0, identifyProperties: undefined, shardCount: 1, compression: null } },
+    0,
   );
+  const sent = [];
+  botShard.connection = { send: data => sent.push(JSON.parse(data)), readyState: 1 };
+  await botShard.send({ op: GatewayOpcodes.Identify, d: { token: 'BOT', intents: 0, shard: [0, 1] } });
+  await botShard.send({ op: GatewayOpcodes.Heartbeat, d: 1 });
+  assert.equal('capabilities' in sent[0].d, false);
+  assert.deepEqual(sent[0].d.shard, [0, 1]);
+  assert.equal(sent[1].op, GatewayOpcodes.Heartbeat);
 });
 
 test('Client#login defaults IDENTIFY presence to web-client unknown/since:0 without mutating options.presence', async () => {

@@ -1,9 +1,5 @@
 'use strict';
 
-const { polyfillDispose } = require('@discordjs/util');
-
-polyfillDispose();
-
 function exportStar(mod, target) {
   for (const key of Object.keys(mod)) {
     if (key !== 'default' && !Object.hasOwn(target, key)) {
@@ -102,7 +98,6 @@ exports.AnonymousGuild = require('./structures/AnonymousGuild');
 exports.Application = require('./structures/interfaces/Application');
 exports.ApplicationCommand = require('./structures/ApplicationCommand');
 exports.AuthorizingIntegrationOwners = require('./structures/AuthorizingIntegrationOwners');
-exports.AutoModerationActionExecution = require('./structures/AutoModerationActionExecution');
 exports.AutoModerationRule = require('./structures/AutoModerationRule');
 exports.Base = require('./structures/Base');
 exports.BaseGuild = require('./structures/BaseGuild');
@@ -194,6 +189,7 @@ exports.Sticker = require('./structures/Sticker').Sticker;
 exports.StickerPack = require('./structures/StickerPack');
 exports.GoLiveStream = require('./structures/GoLiveStream').GoLiveStream;
 exports.StreamBroadcast = require('./client/voice/media/StreamSessions').StreamBroadcast;
+exports.StreamSession = require('./client/voice/media/StreamSessions').StreamSession;
 exports.StreamViewer = require('./client/voice/media/StreamSessions').StreamViewer;
 exports.Team = require('./structures/Team');
 exports.TeamMember = require('./structures/TeamMember');

@@ -29,6 +29,7 @@ const StreamOpcodes = { SetPaused: 22 };
 async function* readChunks(input, signal) {
   const iterator = input[Symbol.asyncIterator]();
   let onAbort;
+  let done = false;
   const aborted = new Promise(resolve => {
     if (signal.aborted) {
       resolve({ done: true });
@@ -46,12 +47,15 @@ async function* readChunks(input, signal) {
         pending.catch(() => {});
         break;
       }
-      if (next.done) break;
+      if (next.done) {
+        done = true;
+        break;
+      }
       yield next.value;
     }
   } finally {
     if (onAbort) signal.removeEventListener('abort', onAbort);
-    if (signal.aborted) {
+    if (!done) {
       if (typeof input.destroy === 'function') input.destroy();
       else Promise.resolve(iterator.return?.()).catch(() => {});
     }
@@ -110,6 +114,7 @@ class StreamSession extends EventEmitter {
     this.connection = null;
     this.server = null;
     this._cancelConnect = null;
+    this._opening = false;
   }
 
   /**
@@ -147,7 +152,8 @@ class StreamSession extends EventEmitter {
    */
   _connect(server) {
     this.server = server;
-    this._cancelConnect?.();
+    const prevCancel = this._cancelConnect;
+    this._cancelConnect = null;
     const previous = this.connection;
     if (previous) {
       previous.removeAllListeners();
@@ -173,7 +179,7 @@ class StreamSession extends EventEmitter {
       lastError = error;
       this.manager.client.emit(Events.Debug, `[STREAM] ${this.role} media error: ${error.message}`);
     });
-    return new Promise((resolve, reject) => {
+    const attempt = new Promise((resolve, reject) => {
       let settled = false;
       const cleanup = () => {
         timers.clearTimeout(timer);
@@ -181,10 +187,12 @@ class StreamSession extends EventEmitter {
         connection.off('close', onClose);
         if (this._cancelConnect === cancel) this._cancelConnect = null;
       };
-      const cancel = () => {
+      const cancel = outcome => {
         if (settled) return;
         settled = true;
         cleanup();
+        if (outcome instanceof Promise) resolve(outcome);
+        else reject(outcome ?? new DiscordjsError(ErrorCodes.StreamEnded));
       };
       const timer = timers
         .setTimeout(() => {
@@ -232,6 +240,8 @@ class StreamSession extends EventEmitter {
       connection.once('close', onClose);
       connection.connect();
     });
+    prevCancel?.(attempt);
+    return attempt;
   }
 
   /**
@@ -243,11 +253,11 @@ class StreamSession extends EventEmitter {
     if (this.ended) return;
     if (!server.endpoint) {
       // The server went away; another update brings the next one.
-      this._cancelConnect?.();
       this.connection?.removeAllListeners();
       this.connection?.destroy();
       this.connection = null;
       this.server = server;
+      if (!this._opening) this._cancelConnect?.();
       return;
     }
     // Pausing also sends an update; only a new server or token means reconnecting.
@@ -255,7 +265,10 @@ class StreamSession extends EventEmitter {
     const attempt = this._connect(server);
     const active = this.connection;
     attempt.catch(error => {
-      if (this.connection === active) this._end(error.message);
+      if (!this._opening && this.connection === active && !this.ended) {
+        this.manager._closeSession(this.guild, this.key);
+        this._end(error.message);
+      }
     });
   }
 

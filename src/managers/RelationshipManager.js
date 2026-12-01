@@ -74,6 +74,18 @@ class RelationshipManager extends CachedManager {
   }
 
   /**
+   * Resolves a {@link Relationship} or {@link UserResolvable} to a cached {@link Relationship}.
+   * @param {Relationship|UserResolvable} user The relationship or user to resolve
+   * @returns {?Relationship}
+   */
+  resolve(user) {
+    const relationship = super.resolve(user);
+    if (relationship) return relationship;
+    const id = this.client.users.resolveId(user);
+    return id ? (this.cache.get(id) ?? null) : null;
+  }
+
+  /**
    * Resolves a {@link Relationship} or {@link UserResolvable} to the other user's id.
    * @param {Relationship|UserResolvable} user The relationship or user to resolve
    * @returns {?Snowflake}

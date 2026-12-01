@@ -9,7 +9,7 @@
     "lint": "biome check .",
     "format": "biome check --write .",
     "fmt": "pnpm run format",
-    "prepack": "pnpm run lint && pnpm run test && node ./scripts/esmDts.mjs"
+    "prepack": "node ./scripts/esmDts.mjs && pnpm run lint && pnpm run test"
   },
   "main": "./src/index.js",
   "types": "./typings/index.d.ts",
@@ -17,7 +17,7 @@
     ".": {
       "import": {
         "types": "./typings/index.d.mts",
-        "default": "./src/index.js"
+        "default": "./src/index.mjs"
       },
       "require": {
         "types": "./typings/index.d.ts",
@@ -59,8 +59,7 @@
     "@discordjs/util": "^1.2.0",
     "@discordjs/ws": "2.0.4",
     "@sapphire/snowflake": "4.0.0",
-    "discord-api-types": "^0.38.60",
-    "qr": "^0.7.2"
+    "discord-api-types": "^0.38.60"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.8",
@@ -69,10 +68,14 @@
     "typescript": "^6.0.3"
   },
   "peerDependencies": {
-    "@snazzah/davey": "^0.1.12"
+    "@snazzah/davey": "^0.1.12",
+    "qr": "^0.7.2"
   },
   "peerDependenciesMeta": {
     "@snazzah/davey": {
+      "optional": true
+    },
+    "qr": {
       "optional": true
     }
   },

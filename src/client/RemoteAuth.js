@@ -1,11 +1,13 @@
 'use strict';
 
-const { createHash, generateKeyPairSync, privateDecrypt, constants } = require('node:crypto');
+const { createHash, generateKeyPair, privateDecrypt, constants } = require('node:crypto');
 const { Buffer } = require('node:buffer');
 const { setInterval, clearInterval, setTimeout, clearTimeout } = require('node:timers');
+const { promisify } = require('node:util');
 const { DiscordjsError, ErrorCodes } = require('../errors');
 const { USER_AGENT, stripRequestBody } = require('../util/UserProperties');
 
+const generateKeyPairAsync = promisify(generateKeyPair);
 const REMOTE_AUTH_GATEWAY = 'wss://remote-auth-gateway.discord.gg/?v=2';
 
 /**
@@ -19,16 +21,30 @@ class RemoteAuth {
 
   constructor(client) {
     this.client = client;
-    const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-    this.privateKey = privateKey;
-    const spki = publicKey.export({ type: 'spki', format: 'der' });
-    this.encodedPublicKey = spki.toString('base64');
-    this.fingerprint = createHash('sha256').update(spki).digest('base64url');
+    this.privateKey = null;
+    this.encodedPublicKey = null;
+    this.fingerprint = null;
     this.ws = null;
     this.heartbeat = null;
     this.timeout = null;
     this.heartbeatAcked = true;
     this.loggingIn = false;
+    this.destroyed = false;
+    this._fail = null;
+  }
+
+  /**
+   * Generates the ephemeral RSA-2048 keypair off the main thread.
+   * @returns {Promise<void>}
+   * @private
+   */
+  async _initKeys() {
+    if (this.privateKey) return;
+    const { publicKey, privateKey } = await generateKeyPairAsync('rsa', { modulusLength: 2048 });
+    this.privateKey = privateKey;
+    const spki = publicKey.export({ type: 'spki', format: 'der' });
+    this.encodedPublicKey = spki.toString('base64');
+    this.fingerprint = createHash('sha256').update(spki).digest('base64url');
   }
 
   /**
@@ -40,30 +56,51 @@ class RemoteAuth {
    */
   run(handlers = {}) {
     return new Promise((resolve, reject) => {
+      let settled = false;
+      const done = value => {
+        if (settled) return;
+        settled = true;
+        this._fail = null;
+        this.destroy();
+        resolve(value);
+      };
       const fail = reason => {
+        if (settled) return;
+        settled = true;
+        this._fail = null;
         this.destroy();
         reject(reason instanceof Error ? reason : new DiscordjsError(ErrorCodes.RemoteAuthFailed, reason));
       };
-      this.ws = new WebSocket(REMOTE_AUTH_GATEWAY, {
-        headers: { Origin: 'https://discord.com', 'User-Agent': USER_AGENT },
-      });
-      this.timeout = setTimeout(() => fail('remote auth session timed out'), RemoteAuth.HANDSHAKE_TIMEOUT_MS);
-      this.ws.addEventListener('error', () => {
-        if (!this.loggingIn) fail('gateway connection error');
-      });
-      // Discord closes the socket right after pending_login; from then on the ticket exchange decides the outcome.
-      this.ws.addEventListener('close', () => {
-        if (!this.loggingIn) fail('gateway closed before login completed');
-      });
-      this.ws.addEventListener('message', ({ data }) => {
-        let message;
-        try {
-          message = JSON.parse(data);
-        } catch {
-          return;
-        }
-        this._handle(message, { ...handlers, resolve, fail }).catch(fail);
-      });
+      this._fail = fail;
+      this._initKeys()
+        .then(() => {
+          if (this.destroyed || settled) return;
+          this.ws = new WebSocket(REMOTE_AUTH_GATEWAY, {
+            headers: { Origin: 'https://discord.com', 'User-Agent': USER_AGENT },
+          });
+          this.timeout = setTimeout(
+            () => fail('remote auth session timed out'),
+            RemoteAuth.HANDSHAKE_TIMEOUT_MS,
+          ).unref();
+          this.ws.addEventListener('error', () => {
+            if (!this.loggingIn && !this.destroyed) fail('gateway connection error');
+          });
+          // Discord closes the socket right after pending_login; from then on the ticket exchange decides the outcome.
+          this.ws.addEventListener('close', () => {
+            if (!this.loggingIn && !this.destroyed) fail('gateway closed before login completed');
+          });
+          this.ws.addEventListener('message', ({ data }) => {
+            if (this.destroyed) return;
+            let message;
+            try {
+              message = JSON.parse(data);
+            } catch {
+              return;
+            }
+            this._handle(message, { ...handlers, resolve: done, fail }).catch(fail);
+          });
+        })
+        .catch(fail);
     });
   }
 
@@ -75,6 +112,7 @@ class RemoteAuth {
    * @private
    */
   async _handle(message, { onQRCode, onUserData, resolve, fail }) {
+    if (this.destroyed) return;
     switch (message.op) {
       case 'hello':
         clearInterval(this.heartbeat);
@@ -87,9 +125,9 @@ class RemoteAuth {
           }
           this.heartbeatAcked = false;
           this._send({ op: 'heartbeat' });
-        }, message.heartbeat_interval);
+        }, message.heartbeat_interval).unref();
         const timeoutMs = message.timeout_ms > 0 ? message.timeout_ms : RemoteAuth.HANDSHAKE_TIMEOUT_MS;
-        this.timeout = setTimeout(() => fail('remote auth session timed out'), timeoutMs);
+        this.timeout = setTimeout(() => fail('remote auth session timed out'), timeoutMs).unref();
         this._send({ op: 'init', encoded_public_key: this.encodedPublicKey });
         break;
       case 'heartbeat_ack':
@@ -108,8 +146,15 @@ class RemoteAuth {
         if (onQRCode) {
           await onQRCode(url);
         } else {
-          // No handler: render a scannable QR to the terminal by default.
-          const { default: encodeQR } = await import('qr');
+          // No handler: render a scannable QR to the terminal when the optional `qr` peer is installed.
+          let encodeQR;
+          try {
+            ({ default: encodeQR } = await import('qr'));
+          } catch {
+            console.log(`Scan with the Discord mobile app · ${url}`);
+            break;
+          }
+          if (this.destroyed) break;
           console.log(`${encodeQR(url, 'ascii')}\nScan with the Discord mobile app · ${url}`);
         }
         break;
@@ -127,8 +172,11 @@ class RemoteAuth {
             auth: false,
           })
           .catch(stripRequestBody);
+        if (this.destroyed) break;
+        const token = this._decrypt(encryptedToken).toString();
+        this._fail = null;
         this.destroy();
-        resolve(this._decrypt(encryptedToken).toString());
+        resolve(token);
         break;
       }
       case 'cancel':
@@ -167,13 +215,19 @@ class RemoteAuth {
    * @returns {void}
    */
   destroy() {
+    this.destroyed = true;
     clearInterval(this.heartbeat);
     clearTimeout(this.timeout);
+    this.heartbeat = null;
+    this.timeout = null;
     try {
       this.ws?.close();
     } catch {
       // the socket was never opened or is already closed
     }
+    const fail = this._fail;
+    this._fail = null;
+    fail?.('remote auth session destroyed');
   }
 }
 

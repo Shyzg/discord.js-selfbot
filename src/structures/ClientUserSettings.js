@@ -23,7 +23,20 @@ const PRELOADED_ROUTE = '/users/@me/settings-proto/1';
 
 const find = (fields, field, wireType) =>
   fields.find(entry => entry.field === field && entry.wireType === wireType)?.value;
-const sortedBytes = fields => encode([...fields].sort((a, b) => a.field - b.field));
+const canonicalFields = fields =>
+  [...fields]
+    .sort((a, b) => a.field - b.field)
+    .map(entry => {
+      if (entry.field === SETTINGS_STATUS && entry.wireType === WireType.LengthDelimited) {
+        try {
+          return { ...entry, value: encode(decode(entry.value).sort((a, b) => a.field - b.field)) };
+        } catch {
+          return entry;
+        }
+      }
+      return entry;
+    });
+const sortedBytes = fields => encode(canonicalFields(fields));
 
 /**
  * The client user's account settings that sync across their devices (user accounts only), read from and written to
@@ -170,16 +183,27 @@ class ClientUserSettings extends Base {
     return queued;
   }
 
-  async _edit({ status, customStatus }) {
+  async _edit(options) {
+    if (typeof options !== 'object' || options === null) {
+      throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'options', 'object', true);
+    }
+    const { status, customStatus } = options;
+    if (status !== undefined && !Statuses.includes(status)) {
+      throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'status', `one of ${Statuses.join(', ')}`);
+    }
+    let encodedCustomStatus = null;
+    if (customStatus !== undefined && customStatus !== null) {
+      if (typeof customStatus !== 'object' || Array.isArray(customStatus)) {
+        throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'customStatus', 'object or null');
+      }
+      encodedCustomStatus = encodeCustomStatus(customStatus);
+    }
     // Without a cached proto, an edit would reset every StatusSettings field it does not set.
     if (!this._fields.length) await this.fetch();
     // shortcut: no required_data_version is sent, so a change made on another device after the last
     // update this client saw can be overwritten. Send it if edits from several devices start clashing.
     let statusSettings = this._statusSettings;
     if (status !== undefined) {
-      if (!Statuses.includes(status)) {
-        throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'status', `one of ${Statuses.join(', ')}`);
-      }
       const wrapper = encode([{ field: 1, wireType: WireType.LengthDelimited, value: Buffer.from(status) }]);
       statusSettings = [
         ...statusSettings.filter(entry => entry.field !== STATUS_STATUS),
@@ -188,20 +212,25 @@ class ClientUserSettings extends Base {
     }
     if (customStatus !== undefined) {
       statusSettings = statusSettings.filter(entry => entry.field !== STATUS_CUSTOM_STATUS);
-      if (customStatus) {
+      if (encodedCustomStatus) {
         statusSettings.push({
           field: STATUS_CUSTOM_STATUS,
           wireType: WireType.LengthDelimited,
-          value: encodeCustomStatus(customStatus),
+          value: encodedCustomStatus,
         });
       }
     }
+    statusSettings.sort((a, b) => a.field - b.field);
     // A PATCH replaces every top-level field it carries, so StatusSettings goes out whole, unknown fields included.
     const settings = encode([
       { field: SETTINGS_STATUS, wireType: WireType.LengthDelimited, value: encode(statusSettings) },
     ]).toString('base64');
     const data = await this.client.rest.patch(PRELOADED_ROUTE, { body: { settings } });
-    this._apply(data?.settings ?? settings, true);
+    const returned = data?.settings ?? settings;
+    const decoded = decode(Buffer.from(returned, 'base64'));
+    // Real Discord PATCH returns the full merged proto (including top-level versions field 1); partial responses omit it.
+    const isFull = decoded.some(entry => entry.field === 1);
+    this._apply(returned, !isFull);
     return this;
   }
 
@@ -230,18 +259,26 @@ class ClientUserSettings extends Base {
 
 function encodeCustomStatus({ text, emoji, expiresAt }) {
   const fields = [];
-  if (text) fields.push({ field: CUSTOM_TEXT, wireType: WireType.LengthDelimited, value: Buffer.from(text) });
+  if (text !== undefined && text !== null) {
+    if (typeof text !== 'string') throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'customStatus.text', 'string');
+    if (text) fields.push({ field: CUSTOM_TEXT, wireType: WireType.LengthDelimited, value: Buffer.from(text) });
+  }
   const resolved = emoji ? resolvePartialEmoji(emoji) : null;
   if (emoji && !resolved) {
     throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'customStatus.emoji', 'EmojiIdentifierResolvable');
   }
-  if (resolved?.id) fields.push({ field: CUSTOM_EMOJI_ID, wireType: WireType.Fixed64, value: BigInt(resolved.id) });
+  if (resolved?.id) {
+    if (!/^\d+$/.test(resolved.id)) {
+      throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'customStatus.emoji', 'EmojiIdentifierResolvable');
+    }
+    fields.push({ field: CUSTOM_EMOJI_ID, wireType: WireType.Fixed64, value: BigInt(resolved.id) });
+  }
   if (resolved?.name) {
     fields.push({ field: CUSTOM_EMOJI_NAME, wireType: WireType.LengthDelimited, value: Buffer.from(resolved.name) });
   }
   if (expiresAt !== undefined && expiresAt !== null) {
     const time = new Date(expiresAt).getTime();
-    if (Number.isNaN(time))
+    if (!Number.isFinite(time) || time < 0)
       throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'customStatus.expiresAt', 'DateResolvable');
     fields.push({ field: CUSTOM_EXPIRES_AT_MS, wireType: WireType.Fixed64, value: BigInt(time) });
   }

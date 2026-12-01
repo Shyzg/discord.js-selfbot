@@ -37,6 +37,7 @@ class ClientVoiceManager {
         // Calls have no guild; user accounts run one shard.
         if (!guild || guild.shardId === shardId) adapter.destroy();
       }
+      this.callChannelId = null;
     });
   }
 
@@ -91,7 +92,7 @@ class ClientVoiceManager {
           return true;
         },
         destroy: () => {
-          this.adapters.delete(channelId);
+          if (this.adapters.get(channelId) === methods) this.adapters.delete(channelId);
         },
       };
     };

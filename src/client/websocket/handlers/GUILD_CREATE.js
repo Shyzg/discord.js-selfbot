@@ -8,6 +8,7 @@ module.exports = (client, { d: data }, shard) => {
   if (guild) {
     if (!guild.available && !data.unavailable) {
       // A newly available guild
+      guild.available = true;
       guild._patch(data);
 
       /**

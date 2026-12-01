@@ -130,7 +130,9 @@ class MediaConnection extends EventEmitter {
   connect() {
     const ws = new WebSocket(`wss://${this.options.endpoint}/?v=8`);
     ws.binaryType = 'arraybuffer';
-    ws.addEventListener('open', () => this.identify());
+    ws.addEventListener('open', () => {
+      if (!this.closed) this.identify();
+    });
     ws.addEventListener('message', event => this.onMessage(event.data));
     ws.addEventListener('close', event => this.onClose(event.code));
     // A close event always follows an error.
@@ -159,6 +161,7 @@ class MediaConnection extends EventEmitter {
   }
 
   onMessage(data) {
+    if (this.closed) return;
     if (typeof data === 'string') {
       let packet;
       try {
@@ -278,14 +281,18 @@ class MediaConnection extends EventEmitter {
     this.udp = udp;
     this.keepAlive = timers.setInterval(() => this.sendKeepAlive(), KEEP_ALIVE_INTERVAL).unref();
     this.discoverAddress(ssrc).then(
-      local =>
+      local => {
+        if (this.closed) return;
         this.send(VoiceOpcodes.SelectProtocol, {
           protocol: 'udp',
           data: { address: local.ip, port: local.port, mode: ENCRYPTION_MODE },
           codecs: this.selectCodecs(),
           rtc_connection_id: crypto.randomUUID(),
-        }),
-      error => this.fail(error),
+        });
+      },
+      error => {
+        if (!this.closed) this.fail(error);
+      },
     );
   }
 
@@ -336,6 +343,7 @@ class MediaConnection extends EventEmitter {
   }
 
   onUdp(message) {
+    if (this.closed) return;
     if (this.pendingDiscovery && message.length >= 74 && message.readUInt16BE(0) === 2) {
       const { resolve, reject, timer } = this.pendingDiscovery;
       this.pendingDiscovery = null;

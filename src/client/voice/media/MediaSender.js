@@ -199,7 +199,13 @@ class OwnerMediaConnection extends MediaConnection {
     const plain = this.codec.plain(frame);
     let wire = plain;
     if (this.dave?.protocolVersion > 0 && this.dave.ready) {
-      wire = this.dave.encrypt(this.davey.MediaType.VIDEO, this.davey.Codec[this.codec.name], plain);
+      try {
+        wire = this.dave.encrypt(this.davey.MediaType.VIDEO, this.davey.Codec[this.codec.name], plain);
+      } catch (error) {
+        this.stats.framesHeld++;
+        if (this.listenerCount('error')) this.emit('error', error);
+        return false;
+      }
       this.stats.framesEncrypted++;
     }
     const payloads = this.codec.packetize(wire, frame, {
@@ -249,7 +255,16 @@ class OwnerMediaConnection extends MediaConnection {
       this.stats.audioPacketsHeld++;
       return false;
     }
-    const payload = this.dave ? this.dave.encrypt(this.davey.MediaType.AUDIO, this.davey.Codec.OPUS, packet) : packet;
+    let payload = packet;
+    if (this.dave) {
+      try {
+        payload = this.dave.encrypt(this.davey.MediaType.AUDIO, this.davey.Codec.OPUS, packet);
+      } catch (error) {
+        this.stats.audioPacketsHeld++;
+        if (this.listenerCount('error')) this.emit('error', error);
+        return false;
+      }
+    }
     const header = rtpHeader({
       payloadType: OPUS_PAYLOAD_TYPE,
       sequence: this.audioSequence,

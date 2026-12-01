@@ -301,12 +301,15 @@ class StreamManager extends BaseManager {
 
   async _open(session, server) {
     this._sessions.set(session.key, session);
+    session._opening = true;
     try {
       return await session._connect(server);
     } catch (error) {
       // Do not leave a stream (or a viewer) behind without media.
       session._close();
       throw error;
+    } finally {
+      session._opening = false;
     }
   }
 
@@ -394,16 +397,11 @@ class StreamManager extends BaseManager {
     if (!pending?.created || !pending.server?.endpoint) return;
     timers.clearTimeout(pending.timer);
     this._pending.delete(key);
-    const closing = this._closing.get(key);
-    if (closing) {
-      timers.clearTimeout(closing.timer);
-      this._closing.delete(key);
-      closing.resolve();
-    }
     pending.resolve({ created: pending.created, server: pending.server });
   }
 
   _onCreate(data) {
+    if (this._closing.has(data.stream_key)) return;
     const pending = this._pending.get(data.stream_key);
     if (!pending) return;
     pending.created = data;
@@ -411,6 +409,7 @@ class StreamManager extends BaseManager {
   }
 
   _onServerUpdate(data) {
+    if (this._closing.has(data.stream_key)) return;
     const pending = this._pending.get(data.stream_key);
     if (pending) {
       pending.server = data;

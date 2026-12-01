@@ -12,10 +12,6 @@ class ActionsManager {
     this.client = client;
 
     this.ApplicationCommandPermissionsUpdate = this.load(require('./ApplicationCommandPermissionsUpdate.js'));
-    this.AutoModerationActionExecution = this.load(require('./AutoModerationActionExecution.js'));
-    this.AutoModerationRuleCreate = this.load(require('./AutoModerationRuleCreate.js'));
-    this.AutoModerationRuleDelete = this.load(require('./AutoModerationRuleDelete.js'));
-    this.AutoModerationRuleUpdate = this.load(require('./AutoModerationRuleUpdate.js'));
     this.ChannelCreate = this.load(require('./ChannelCreate.js'));
     this.ChannelDelete = this.load(require('./ChannelDelete.js'));
     this.ChannelUpdate = this.load(require('./ChannelUpdate.js'));
@@ -46,8 +42,6 @@ class ActionsManager {
     this.GuildStickerUpdate = this.load(require('./GuildStickerUpdate.js'));
     this.GuildStickersUpdate = this.load(require('./GuildStickersUpdate.js'));
     this.GuildUpdate = this.load(require('./GuildUpdate.js'));
-    this.InviteCreate = this.load(require('./InviteCreate.js'));
-    this.InviteDelete = this.load(require('./InviteDelete.js'));
     this.MessageCreate = this.load(require('./MessageCreate.js'));
     this.MessageDelete = this.load(require('./MessageDelete.js'));
     this.MessageDeleteBulk = this.load(require('./MessageDeleteBulk.js'));

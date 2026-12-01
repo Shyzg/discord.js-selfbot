@@ -3,10 +3,6 @@
 /**
  * @typedef {Object} Events
  * @property {string} ApplicationCommandPermissionsUpdate applicationCommandPermissionsUpdate
- * @property {string} AutoModerationActionExecution autoModerationActionExecution
- * @property {string} AutoModerationRuleCreate autoModerationRuleCreate
- * @property {string} AutoModerationRuleDelete autoModerationRuleDelete
- * @property {string} AutoModerationRuleUpdate autoModerationRuleUpdate
  * @property {string} CacheSweep cacheSweep
  * @property {string} CallCreate callCreate
  * @property {string} CallDelete callDelete
@@ -51,8 +47,6 @@
  * @property {string} GuildStickerUpdate stickerUpdate
  * @property {string} GuildUnavailable guildUnavailable
  * @property {string} GuildUpdate guildUpdate
- * @property {string} InviteCreate inviteCreate
- * @property {string} InviteDelete inviteDelete
  * @property {string} MessageBulkDelete messageDeleteBulk
  * @property {string} MessageCreate messageCreate
  * @property {string} MessageDelete messageDelete
@@ -105,10 +99,6 @@
  */
 module.exports = {
   ApplicationCommandPermissionsUpdate: 'applicationCommandPermissionsUpdate',
-  AutoModerationActionExecution: 'autoModerationActionExecution',
-  AutoModerationRuleCreate: 'autoModerationRuleCreate',
-  AutoModerationRuleDelete: 'autoModerationRuleDelete',
-  AutoModerationRuleUpdate: 'autoModerationRuleUpdate',
   CacheSweep: 'cacheSweep',
   CallCreate: 'callCreate',
   CallDelete: 'callDelete',
@@ -153,8 +143,6 @@ module.exports = {
   GuildStickerUpdate: 'stickerUpdate',
   GuildUnavailable: 'guildUnavailable',
   GuildUpdate: 'guildUpdate',
-  InviteCreate: 'inviteCreate',
-  InviteDelete: 'inviteDelete',
   MessageBulkDelete: 'messageDeleteBulk',
   MessageCreate: 'messageCreate',
   MessageDelete: 'messageDelete',

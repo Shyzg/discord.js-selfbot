@@ -151,9 +151,7 @@ class GuildManager extends CachedManager {
 
   /**
    * Creates a guild.
-   * <warn>This is only available to bots in fewer than 10 guilds.</warn>
    * @param {GuildCreateOptions} options Options for creating the guild
-   * @deprecated API related to guild ownership may no longer be used.
    * @returns {Promise<Guild>} The guild that was created
    */
   async create({
@@ -424,8 +422,14 @@ class GuildManager extends CachedManager {
       if (!cached) throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'guilds', 'GuildResolvable of a cached guild');
       return cached;
     });
+    const previous = resolved.map(guild => [guild, guild._subscription]);
     for (const guild of resolved) guild._subscription = subscription;
-    await this._sendSubscriptions(resolved);
+    try {
+      await this._sendSubscriptions(resolved);
+    } catch (error) {
+      for (const [guild, old] of previous) guild._subscription = old;
+      throw error;
+    }
   }
 
   /**

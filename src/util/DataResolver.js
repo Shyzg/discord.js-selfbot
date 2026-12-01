@@ -104,14 +104,17 @@ async function resolveFile(resource) {
 
   if (typeof resource?.[Symbol.asyncIterator] === 'function') {
     const buffers = [];
-    for await (const data of resource) buffers.push(Buffer.from(data));
+    for await (const data of resource) buffers.push(Buffer.isBuffer(data) ? data : Buffer.from(data));
     return { data: Buffer.concat(buffers) };
   }
 
   if (typeof resource === 'string') {
-    if (/^https?:\/\//.test(resource)) {
+    if (/^https?:\/\//i.test(resource)) {
       const res = await fetch(resource, { signal: AbortSignal.timeout(30_000) });
-      if (!res.ok) throw new Error(`Failed to fetch ${resource}: HTTP ${res.status}`);
+      if (!res.ok) {
+        await res.body?.cancel();
+        throw new Error(`Failed to fetch ${resource}: HTTP ${res.status}`);
+      }
       return { data: Buffer.from(await res.arrayBuffer()), contentType: res.headers.get('content-type') };
     }
 
@@ -156,7 +159,8 @@ async function resolveImage(image) {
     return image;
   }
   const file = await resolveFile(image);
-  return resolveBase64(file.data);
+  const contentType = file.contentType?.split(';', 1)[0].trim();
+  return resolveBase64(file.data, contentType || undefined);
 }
 
 module.exports = {

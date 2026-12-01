@@ -11,18 +11,6 @@ function isUserShard(options) {
   return options?.intents === undefined && Boolean(options?.identifyProperties);
 }
 
-/**
- * Whether a gateway payload is a user-account IDENTIFY: op 2, no intents, and web-client properties set
- * (only user mode passes `identifyProperties` without `intents`).
- * @param {?Object} payload The outgoing gateway payload
- * @param {?Object} options The shard strategy options (the @discordjs/ws manager options)
- * @returns {boolean}
- * @private
- */
-function isUserIdentify(payload, options) {
-  return payload?.op === GatewayOpcodes.Identify && isUserShard(options);
-}
-
 let patched = false;
 const userClients = new WeakMap();
 
@@ -75,4 +63,4 @@ function patchUserIdentify() {
   };
 }
 
-module.exports = { patchUserIdentify, registerUserClient, isUserIdentify, TOO_MANY_SESSIONS_CLOSE_CODE };
+module.exports = { patchUserIdentify, registerUserClient, TOO_MANY_SESSIONS_CLOSE_CODE };

@@ -119,7 +119,6 @@ import {
   FormattingPatterns,
   ForumLayoutType,
   GatewayActivity,
-  GatewayAutoModerationActionExecutionDispatchData,
   GatewayDispatchEvents,
   GatewayIntentBits,
   GatewayVoiceChannelEffectSendDispatchData,
@@ -363,25 +362,6 @@ export abstract class AnonymousGuild extends BaseGuild {
   public verificationLevel: GuildVerificationLevel;
   public bannerURL(options?: ImageURLOptions): string | null;
   public splashURL(options?: ImageURLOptions): string | null;
-}
-
-export class AutoModerationActionExecution {
-  private constructor(data: GatewayAutoModerationActionExecutionDispatchData, guild: Guild);
-  public guild: Guild;
-  public action: AutoModerationAction;
-  public ruleId: Snowflake;
-  public ruleTriggerType: AutoModerationRuleTriggerType;
-  public get user(): User | null;
-  public userId: Snowflake;
-  public get channel(): GuildTextBasedChannel | ForumChannel | MediaChannel | null;
-  public channelId: Snowflake | null;
-  public get member(): GuildMember | null;
-  public messageId: Snowflake | null;
-  public alertSystemMessageId: Snowflake | null;
-  public content: string;
-  public matchedKeyword: string | null;
-  public matchedContent: string | null;
-  public get autoModerationRule(): AutoModerationRule | null;
 }
 
 export class AutoModerationRule extends Base {
@@ -1260,7 +1240,6 @@ export class Guild extends AnonymousGuild {
   ): Promise<Guild>;
   public setIcon(icon: BufferResolvable | Base64Resolvable | null, reason?: string): Promise<Guild>;
   public setName(name: string, reason?: string): Promise<Guild>;
-  /** @deprecated API related to guild ownership may no longer be used. */
   public setOwner(owner: GuildMemberResolvable, reason?: string): Promise<Guild>;
   public setPreferredLocale(preferredLocale: Locale | null, reason?: string): Promise<Guild>;
   public setPublicUpdatesChannel(publicUpdatesChannel: TextChannelResolvable | null, reason?: string): Promise<Guild>;
@@ -1272,7 +1251,6 @@ export class Guild extends AnonymousGuild {
   public setVerificationLevel(verificationLevel: GuildVerificationLevel | null, reason?: string): Promise<Guild>;
   public setPremiumProgressBarEnabled(enabled?: boolean, reason?: string): Promise<Guild>;
   public setWidgetSettings(settings: GuildWidgetSettingsData, reason?: string): Promise<Guild>;
-  /** @deprecated API related to guild ownership may no longer be used. */
   public setMFALevel(level: GuildMFALevel, reason?: string): Promise<Guild>;
   public toJSON(): unknown;
 }
@@ -1613,7 +1591,6 @@ export class GuildTemplate extends Base {
   public guildId: Snowflake;
   public serializedGuild: APITemplateSerializedSourceGuild;
   public unSynced: boolean | null;
-  /** @deprecated API related to guild ownership may no longer be used. */
   public createGuild(name: string, icon?: BufferResolvable | Base64Resolvable): Promise<Guild>;
   public delete(): Promise<GuildTemplate>;
   public edit(options?: GuildTemplateEditOptions): Promise<GuildTemplate>;
@@ -3421,7 +3398,6 @@ export interface FetchSoundboardSoundsOptions {
 
 export class GuildManager extends CachedManager<Snowflake, Guild, GuildResolvable> {
   private constructor(client: Client<true>, iterable?: Iterable<RawGuildData>);
-  /** @deprecated API related to guild ownership may no longer be used. */
   public create(options: GuildCreateOptions): Promise<Guild>;
   public fetch(options: Snowflake | FetchGuildOptions): Promise<Guild>;
   public fetch(options?: FetchGuildsOptions): Promise<Collection<Snowflake, OAuth2Guild>>;
@@ -4650,20 +4626,14 @@ export type OmitPartialGroupDMChannel<Structure extends { channel: Channel }> = 
 };
 
 export interface VoiceServerUpdateData {
+  channelId: Snowflake | null;
   endpoint: string | null;
-  guildId: Snowflake;
+  guildId: Snowflake | null;
   token: string;
 }
 
 export interface ClientEvents {
   applicationCommandPermissionsUpdate: [data: ApplicationCommandPermissionsUpdateData];
-  autoModerationActionExecution: [autoModerationActionExecution: AutoModerationActionExecution];
-  autoModerationRuleCreate: [autoModerationRule: AutoModerationRule];
-  autoModerationRuleDelete: [autoModerationRule: AutoModerationRule];
-  autoModerationRuleUpdate: [
-    oldAutoModerationRule: AutoModerationRule | null,
-    newAutoModerationRule: AutoModerationRule,
-  ];
   cacheSweep: [message: string];
   callCreate: [call: Call];
   callDelete: [call: Call];
@@ -4707,8 +4677,6 @@ export interface ClientEvents {
     newSoundboardSound: GuildSoundboardSound,
   ];
   guildSoundboardSoundsUpdate: [soundboardSounds: ReadonlyCollection<Snowflake, GuildSoundboardSound>, guild: Guild];
-  inviteCreate: [invite: Invite];
-  inviteDelete: [invite: Invite];
   messageCreate: [message: Message];
   messageDelete: [message: Message | PartialMessage];
   messagePollVoteAdd: [pollAnswer: PollAnswer | PartialPollAnswer, userId: Snowflake];
@@ -4896,10 +4864,6 @@ export declare const Colors: {
 
 export enum Events {
   ApplicationCommandPermissionsUpdate = 'applicationCommandPermissionsUpdate',
-  AutoModerationActionExecution = 'autoModerationActionExecution',
-  AutoModerationRuleCreate = 'autoModerationRuleCreate',
-  AutoModerationRuleDelete = 'autoModerationRuleDelete',
-  AutoModerationRuleUpdate = 'autoModerationRuleUpdate',
   ClientReady = 'clientReady',
   GuildAuditLogEntryCreate = 'guildAuditLogEntryCreate',
   GuildAvailable = 'guildAvailable',
@@ -4915,8 +4879,6 @@ export enum Events {
   GuildIntegrationsUpdate = 'guildIntegrationsUpdate',
   GuildRoleCreate = 'roleCreate',
   GuildRoleDelete = 'roleDelete',
-  InviteCreate = 'inviteCreate',
-  InviteDelete = 'inviteDelete',
   GuildRoleUpdate = 'roleUpdate',
   GuildEmojiCreate = 'emojiCreate',
   GuildEmojiDelete = 'emojiDelete',
@@ -5426,7 +5388,6 @@ export interface GuildChannelOverwriteOptions {
   type?: OverwriteType;
 }
 
-/** @deprecated API related to guild ownership may no longer be used. */
 export interface GuildCreateOptions {
   name: string;
   icon?: BufferResolvable | Base64Resolvable | null;
@@ -5454,7 +5415,6 @@ export interface GuildEditOptions {
   afkTimeout?: number;
   afkChannel?: VoiceChannelResolvable | null;
   icon?: BufferResolvable | Base64Resolvable | null;
-  /** @deprecated API related to guild ownership may no longer be used. */
   owner?: GuildMemberResolvable;
   splash?: BufferResolvable | Base64Resolvable | null;
   discoverySplash?: BufferResolvable | Base64Resolvable | null;
@@ -6030,7 +5990,6 @@ export interface PresenceData {
 
 export type PresenceResolvable = Presence | UserResolvable | Snowflake;
 
-/** @deprecated API related to guild ownership may no longer be used. */
 export interface PartialChannelData {
   id?: Snowflake | number;
   parentId?: Snowflake | number;
@@ -6105,7 +6064,6 @@ export interface PartialThreadMember extends Partialize<ThreadMember, 'flags' | 
 
 export interface PartialSoundboardSound extends Partialize<SoundboardSound, 'available' | 'name' | 'volume'> {}
 
-/** @deprecated API related to guild ownership may no longer be used. */
 export interface PartialOverwriteData {
   id: Snowflake | number;
   type?: OverwriteType;
@@ -6113,7 +6071,6 @@ export interface PartialOverwriteData {
   deny?: PermissionResolvable;
 }
 
-/** @deprecated API related to guild ownership may no longer be used. */
 export interface PartialRoleData extends RoleData {
   id?: Snowflake | number;
 }

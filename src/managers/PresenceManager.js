@@ -48,6 +48,7 @@ class PresenceManager extends CachedManager {
    * @returns {?Snowflake}
    */
   resolveId(presence) {
+    if (presence instanceof this.holds) return presence.userId;
     const presenceResolvable = super.resolveId(presence);
     if (presenceResolvable) return presenceResolvable;
     const userId = this.client.users.resolveId(presence);

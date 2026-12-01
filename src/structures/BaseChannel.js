@@ -32,7 +32,7 @@ class BaseChannel extends Base {
        * <info>This is only `null` in a {@link PartialGroupDMChannel}. In all other cases, it is not `null`.</info>
        * @type {?Readonly<ChannelFlagsBitField>}
        */
-      this.flags = new ChannelFlagsBitField(data.flags).freeze();
+      this.flags = data.flags === null ? null : new ChannelFlagsBitField(data.flags).freeze();
     } else {
       this.flags ??= new ChannelFlagsBitField().freeze();
     }
