@@ -430,11 +430,14 @@ test('components on a plain bot message go to the application in the command ind
   await assert.rejects(viaIndex);
   assert.equal(indexed.application_id, APP);
 
-  client.rest.get = async () => {
+  const fallbackClient = readyClient();
+  const fallbackRequests = fakeRest(fallbackClient);
+  fallbackClient.rest.get = async () => {
     throw new Error('Missing Access');
   };
-  const viaBot = message.clickButton('go');
-  const fallback = await answer(client, requests, nonce => [
+  const fallbackMessage = fallbackClient.channels.cache.get('11').messages._add(rawMessage('500', { components }));
+  const viaBot = fallbackMessage.clickButton('go');
+  const fallback = await answer(fallbackClient, fallbackRequests, nonce => [
     ['INTERACTION_FAILURE', { id: '2', nonce, reason_code: 1 }],
   ]);
   await assert.rejects(viaBot);

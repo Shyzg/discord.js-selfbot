@@ -183,6 +183,7 @@ class GuildMemberManager extends CachedManager {
       new Promise((resolve, reject) => {
         const collected = new Collection();
         let nextStart = 0;
+        let requestedStart = 0;
         let subscribed = false;
         // Each op 37 replaces the guild's subscription, so keep the flags of a Guild#subscribe() in every frame.
         const sendSubscription = channels =>
@@ -227,6 +228,7 @@ class GuildMemberManager extends CachedManager {
                   [0, 99],
                   [nextStart, nextStart + 99],
                 ];
+          requestedStart = nextStart;
           nextStart += 100;
           try {
             const pending = sendSubscription({ [channelId]: window });
@@ -245,9 +247,11 @@ class GuildMemberManager extends CachedManager {
         const handler = packet => {
           if (packet.t !== 'GUILD_MEMBER_LIST_UPDATE' || packet.d.guild_id !== this.guild.id) return;
           const before = collected.size;
-          let sawSync = false;
+          let sawTargetSync = false;
           for (const op of packet.d.ops ?? []) {
-            if (op.op === 'SYNC') sawSync = true;
+            if (op.op === 'SYNC' && (!Array.isArray(op.range) || op.range[0] === requestedStart)) {
+              sawTargetSync = true;
+            }
             const items = op.op === 'SYNC' ? (op.items ?? []) : op.item ? [op.item] : [];
             for (const item of items) {
               if (item?.member) {
@@ -262,7 +266,7 @@ class GuildMemberManager extends CachedManager {
           }
           if (collected.size > before) {
             timer.refresh();
-            if (sawSync) sendNext();
+            if (sawTargetSync) sendNext();
           }
         };
         this.client.incrementMaxListeners();
@@ -300,7 +304,7 @@ class GuildMemberManager extends CachedManager {
     if (nonce.length > 32) throw new DiscordjsRangeError(ErrorCodes.MemberFetchNonceLength);
     // Users need one of these to request the whole list (docs.discord.food, Request Guild Members), so fail now
     // rather than wait for chunks that may never come. An uncached or partial `me` can't be checked; let it through.
-    const me = this.cache.get(this.client.user.id);
+    const me = this.cache.get(this.client.user?.id);
     const fullList = [PermissionFlagsBits.ManageRoles, PermissionFlagsBits.KickMembers, PermissionFlagsBits.BanMembers];
     if (!query && !users && me && !me.partial && !me.permissions.any(fullList)) {
       throw new DiscordjsError(ErrorCodes.GuildMembersMissingPermissions);
@@ -350,7 +354,7 @@ class GuildMemberManager extends CachedManager {
       };
 
       const rateLimitHandler = payload => {
-        if (payload.t === GatewayDispatchEvents.RateLimited && payload.d.meta.nonce === nonce) {
+        if (payload.t === GatewayDispatchEvents.RateLimited && payload.d?.meta?.nonce === nonce) {
           cleanup();
           reject(new GatewayRateLimitError(payload.d, requestData));
         }

@@ -2,6 +2,7 @@
 
 const { Routes } = require('discord-api-types/v10');
 const CachedManager = require('./CachedManager');
+const { DiscordjsTypeError, ErrorCodes } = require('../errors');
 const { BaseChannel } = require('../structures/BaseChannel');
 const { createChannel } = require('../util/Channels');
 const { ThreadChannelTypes } = require('../util/Constants');
@@ -25,17 +26,24 @@ class ChannelManager extends CachedManager {
    */
 
   _add(data, guild, { cache = true, allowUnknownGuild = false } = {}) {
+    if (data instanceof BaseChannel) {
+      if (cache && !allowUnknownGuild) this.cache.set(data.id, data);
+      return data;
+    }
     const existing = this.cache.get(data.id);
     if (existing) {
-      if (cache) existing._patch(data);
-      guild?.channels?._add(existing);
-      if (ThreadChannelTypes.includes(existing.type)) {
-        existing.parent?.threads?._add(existing);
+      if (cache) {
+        existing._patch(data);
+        guild?.channels?._add(existing);
+        if (ThreadChannelTypes.includes(existing.type)) {
+          existing.parent?.threads?._add(existing);
+        }
+        return existing;
       }
-      return existing;
+      return createChannel(this.client, data, guild, { allowUnknownGuild, cache: false });
     }
 
-    const channel = createChannel(this.client, data, guild, { allowUnknownGuild });
+    const channel = createChannel(this.client, data, guild, { allowUnknownGuild, cache });
 
     if (!channel) {
       this.client.emit(Events.Debug, `Failed to find guild, or unknown type for channel ${data.id} ${data.type}`);
@@ -110,6 +118,9 @@ class ChannelManager extends CachedManager {
    *   .catch(console.error);
    */
   async fetch(id, { allowUnknownGuild = false, cache = true, force = false } = {}) {
+    if (typeof id !== 'string' || !id) {
+      throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'id', 'Snowflake');
+    }
     if (!force) {
       const existing = this.cache.get(id);
       if (existing && !existing.partial) return existing;

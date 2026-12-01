@@ -10,6 +10,7 @@ const {
   InteractionType,
   MessageFlags,
 } = require('discord-api-types/v10');
+const { SelectMenuTypes } = require('./Constants');
 const Events = require('./Events');
 const { DiscordjsError, DiscordjsRangeError, DiscordjsTypeError, ErrorCodes } = require('../errors');
 const Modal = require('../structures/Modal');
@@ -20,19 +21,45 @@ const Modal = require('../structures/Modal');
 const RESPONSE_TIMEOUT = 15_000;
 const SUCCESS_GRACE = 3_000;
 const DEFERRED_TIMEOUT = 60_000;
+const COMMAND_INDEX_TTL = 60_000;
 
 const SubcommandTypes = [ApplicationCommandOptionType.Subcommand, ApplicationCommandOptionType.SubcommandGroup];
-const SelectMenuTypes = [
-  ComponentType.StringSelect,
-  ComponentType.UserSelect,
-  ComponentType.RoleSelect,
-  ComponentType.MentionableSelect,
-  ComponentType.ChannelSelect,
-];
+const MultiValueModalTypes = [...SelectMenuTypes, ComponentType.FileUpload, ComponentType.CheckboxGroup];
+
+const commandIndexCaches = new WeakMap();
+const activeWaits = new WeakMap();
 
 const isPlainObject = value =>
   value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
 const optionError = (option, problem) => new DiscordjsTypeError(ErrorCodes.InteractionCommandOption, option, problem);
+
+async function fetchCommandIndex(client, route) {
+  let cache = commandIndexCaches.get(client);
+  if (!cache) {
+    cache = new Map();
+    commandIndexCaches.set(client, cache);
+  }
+  const now = Date.now();
+  const cached = cache.get(route);
+  if (cached && cached.expiresAt > now) return cached.data;
+  const data = await client.rest.get(route);
+  cache.set(route, { data, expiresAt: now + COMMAND_INDEX_TTL });
+  return data;
+}
+
+/**
+ * Clears cached command indexes and cancels any pending interaction waits for a client.
+ * @param {Client} client The client being cleared or destroyed
+ * @private
+ */
+function clearInteractions(client) {
+  commandIndexCaches.delete(client);
+  const waits = activeWaits.get(client);
+  if (waits) {
+    for (const cancel of [...waits]) cancel();
+    waits.clear();
+  }
+}
 
 /**
  * Finds a bot's application and its commands in the command index of the channel (its guild's, or the private
@@ -54,7 +81,10 @@ async function findApplication(client, channel, botId) {
   const route = channel.guildId
     ? `/guilds/${channel.guildId}/application-command-index`
     : `/channels/${channel.id}/application-command-index`;
-  return pick(await client.rest.get(route)) ?? pick(await client.rest.get('/users/@me/application-command-index'));
+  return (
+    pick(await fetchCommandIndex(client, route)) ??
+    pick(await fetchCommandIndex(client, '/users/@me/application-command-index'))
+  );
 }
 
 function coerceOption(definition, raw) {
@@ -74,9 +104,11 @@ function coerceOption(definition, raw) {
       return String(raw);
     case ApplicationCommandOptionType.Integer:
     case ApplicationCommandOptionType.Number: {
-      const value = Number(raw);
       const integer = definition.type === ApplicationCommandOptionType.Integer;
-      if (integer ? !Number.isInteger(value) : Number.isNaN(value)) {
+      const badInput =
+        typeof raw === 'boolean' || (typeof raw === 'string' && raw.trim() === '') || typeof raw === 'symbol';
+      const value = badInput ? Number.NaN : Number(raw);
+      if (integer ? !Number.isInteger(value) : !Number.isFinite(value)) {
         throw optionError(definition.name, integer ? 'must be an integer' : 'must be a number');
       }
       return value;
@@ -189,6 +221,7 @@ function sendInteraction(client, body, { message = null } = {}) {
       if (settled) return;
       settled = true;
       timers.clearTimeout(timer);
+      activeWaits.get(client)?.delete(cancel);
       client.off(Events.Raw, onRaw);
       client.off(Events.MessageCreate, onMessage);
       client.decrementMaxListeners();
@@ -196,6 +229,7 @@ function sendInteraction(client, body, { message = null } = {}) {
       if (error) reject(error);
       else resolve(result);
     };
+    const cancel = () => finish(new DiscordjsError(ErrorCodes.InteractionFailed, 'client_destroyed'));
     const onReply = reply => {
       if (!reply.flags.has(MessageFlags.Loading)) {
         finish(null, reply);
@@ -207,7 +241,10 @@ function sendInteraction(client, body, { message = null } = {}) {
     // The messageUpdate event only fires for cached messages, so edits are read from the packet.
     const onEdit = data => {
       if (placeholder?.id === data.id) {
-        if (!(data.flags & MessageFlags.Loading)) finish(null, placeholder.channel.messages._add(data, false));
+        if ('flags' in data && !(data.flags & MessageFlags.Loading)) {
+          const updated = placeholder.channel?.messages._add(data, false) ?? placeholder;
+          finish(null, updated);
+        }
         return;
       }
       if (message?.id !== data.id) return;
@@ -229,6 +266,13 @@ function sendInteraction(client, body, { message = null } = {}) {
           if (acknowledged || !ours(data)) return;
           interactionId ??= data.id;
           acknowledged = true;
+          if (interactionId !== null && early.has(interactionId)) {
+            const reply = early.get(interactionId);
+            early.clear();
+            onReply(reply);
+            return;
+          }
+          early.clear();
           if (edited) finish(null, edited);
           else if (!placeholder) wait(SUCCESS_GRACE, () => finish(null, null));
           break;
@@ -251,6 +295,12 @@ function sendInteraction(client, body, { message = null } = {}) {
       else if (interactionId === null) early.set(id, reply);
     };
 
+    let waits = activeWaits.get(client);
+    if (!waits) {
+      waits = new Set();
+      activeWaits.set(client, waits);
+    }
+    waits.add(cancel);
     wait(RESPONSE_TIMEOUT, () => finish(new DiscordjsError(ErrorCodes.InteractionTimeout)));
     client.incrementMaxListeners();
     client.incrementMaxListeners();
@@ -305,9 +355,10 @@ async function sendSlash(channel, bot, command, args) {
  */
 async function applicationIdOf(message) {
   if (message.applicationId) return message.applicationId;
-  const found =
-    message.channel && (await findApplication(message.client, message.channel, message.author.id).catch(() => null));
-  return found?.application.id ?? message.author.id;
+  const authorId = message.author?.id;
+  if (!authorId) throw new DiscordjsError(ErrorCodes.InteractionApplicationNotFound, 'unknown');
+  const found = message.channel && (await findApplication(message.client, message.channel, authorId).catch(() => null));
+  return found?.application.id ?? authorId;
 }
 
 function findUsableComponent(message, component, types) {
@@ -365,9 +416,12 @@ async function selectMenu(message, menu, values) {
     throw new DiscordjsRangeError(ErrorCodes.InteractionSelectValues, `choose ${min} to ${max} of them`);
   }
   const unknown =
-    component.type === ComponentType.StringSelect &&
-    resolved.find(value => !component.options.some(option => option.value === value));
-  if (unknown) throw new DiscordjsRangeError(ErrorCodes.InteractionSelectValues, `"${unknown}" is not an option`);
+    component.type === ComponentType.StringSelect
+      ? resolved.find(value => !component.options.some(option => option.value === value))
+      : undefined;
+  if (unknown !== undefined) {
+    throw new DiscordjsRangeError(ErrorCodes.InteractionSelectValues, `"${unknown}" is not an option`);
+  }
   return sendComponent(message, {
     component_type: component.type,
     custom_id: component.customId,
@@ -387,11 +441,33 @@ function fillModalComponent(component, values) {
   }
   // Text displays and other components without a custom id are not part of the submission.
   if (!component.custom_id) return null;
-  const value = values[component.custom_id];
-  if (SelectMenuTypes.includes(component.type)) {
-    return { type: component.type, custom_id: component.custom_id, values: value === undefined ? [] : [value].flat() };
+  const hasValue = Object.hasOwn(values, component.custom_id);
+  const raw = hasValue ? values[component.custom_id] : undefined;
+  if (MultiValueModalTypes.includes(component.type)) {
+    const list =
+      raw === undefined || raw === null
+        ? []
+        : [raw]
+            .flat()
+            .filter(entry => entry !== undefined && entry !== null)
+            .map(entry => (typeof entry === 'string' ? entry : (entry?.id ?? String(entry))));
+    return { type: component.type, custom_id: component.custom_id, values: list };
   }
-  return { type: component.type, custom_id: component.custom_id, value: value ?? component.value ?? '' };
+  if (component.type === ComponentType.Checkbox) {
+    return { type: component.type, custom_id: component.custom_id, value: Boolean(hasValue ? raw : component.default) };
+  }
+  if (component.type === ComponentType.RadioGroup) {
+    return {
+      type: component.type,
+      custom_id: component.custom_id,
+      value: hasValue ? (raw ?? null) : (component.value ?? null),
+    };
+  }
+  return {
+    type: component.type,
+    custom_id: component.custom_id,
+    value: hasValue ? String(raw ?? '') : (component.value ?? ''),
+  };
 }
 
 /**
@@ -416,4 +492,4 @@ async function submitModal(modal, values) {
   });
 }
 
-module.exports = { clickButton, selectMenu, sendSlash, submitModal };
+module.exports = { clearInteractions, clickButton, selectMenu, sendSlash, submitModal };

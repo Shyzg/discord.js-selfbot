@@ -27,6 +27,7 @@ function userClient() {
 test('handshake: init, nonce proof, QR url, and token decryption', async () => {
   const client = userClient();
   const remote = new RemoteAuth(client);
+  await remote._initKeys();
   const sent = [];
   remote.ws = { send: payload => sent.push(JSON.parse(payload)), close: () => {} };
   const ctx = {
@@ -37,7 +38,6 @@ test('handshake: init, nonce proof, QR url, and token decryption', async () => {
   };
 
   await remote._handle({ op: 'hello', heartbeat_interval: 1e9 }, ctx);
-  remote.destroy(); // stop the heartbeat timer so the test process can exit
   assert.equal(sent[0].op, 'init');
   assert.equal(sent[0].encoded_public_key, remote.encodedPublicKey);
 
@@ -69,6 +69,7 @@ test('handshake: init, nonce proof, QR url, and token decryption', async () => {
 
 test('pending_ticket decrypts the account preview', async () => {
   const remote = new RemoteAuth(userClient());
+  await remote._initKeys();
   remote.ws = { send: () => {}, close: () => {} };
   let user;
   await remote._handle(
@@ -102,6 +103,7 @@ test('a cancel op fails the handshake', async () => {
 
 test('pending_remote_init renders a QR to the terminal when no onQRCode handler is given', async () => {
   const remote = new RemoteAuth(userClient());
+  await remote._initKeys();
   remote.ws = { send: () => {}, close: () => {} };
   const logs = [];
   const original = console.log;
@@ -135,6 +137,7 @@ test('the socket closing right after pending_login does not fail the login', asy
   };
   const client = userClient();
   const remote = new RemoteAuth(client);
+  await remote._initKeys();
   client.rest = {
     post: async () => {
       await setTimeout(20);
@@ -143,6 +146,7 @@ test('the socket closing right after pending_login does not fail the login', asy
   };
 
   const login = remote.run({ onQRCode: () => {} });
+  while (!sockets.length) await setTimeout(5);
   const [socket] = sockets;
   socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ op: 'pending_login', ticket: 'T' }) }));
   socket.dispatchEvent(new Event('close'));
@@ -165,6 +169,7 @@ test('a socket error during teardown after pending_login does not fail the login
   };
   const client = userClient();
   const remote = new RemoteAuth(client);
+  await remote._initKeys();
   client.rest = {
     post: async () => {
       await setTimeout(20);
@@ -173,6 +178,7 @@ test('a socket error during teardown after pending_login does not fail the login
   };
 
   const login = remote.run({ onQRCode: () => {} });
+  while (!sockets.length) await setTimeout(5);
   const [socket] = sockets;
   socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ op: 'pending_login', ticket: 'T' }) }));
   socket.dispatchEvent(new Event('error'));
@@ -194,11 +200,13 @@ test('an async onQRCode handler rejection fails run() cleanly', async t => {
     close() {}
   };
   const remote = new RemoteAuth(userClient());
+  await remote._initKeys();
   const login = remote.run({
     onQRCode: async () => {
       throw new Error('qr ui broke');
     },
   });
+  while (!sockets.length) await setTimeout(5);
   sockets[0].dispatchEvent(
     new MessageEvent('message', {
       data: JSON.stringify({ op: 'pending_remote_init', fingerprint: remote.fingerprint }),
@@ -209,6 +217,7 @@ test('an async onQRCode handler rejection fails run() cleanly', async t => {
 
 test('pending_remote_init rejects a mismatched public-key fingerprint', async () => {
   const remote = new RemoteAuth(userClient());
+  await remote._initKeys();
   remote.ws = { send: () => {}, close: () => {} };
   let failed;
   let called = false;
@@ -230,6 +239,7 @@ test('pending_remote_init rejects a mismatched public-key fingerprint', async ()
 
 test('pending_ticket normalizes default-avatar sentinel "0" to null', async () => {
   const remote = new RemoteAuth(userClient());
+  await remote._initKeys();
   remote.ws = { send: () => {}, close: () => {} };
   let user;
   await remote._handle(

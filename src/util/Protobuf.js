@@ -31,11 +31,15 @@ function readVarint(buffer, offset) {
   let value = 0n;
   let shift = 0n;
   let byte;
+  let count = 0;
   do {
     if (offset >= buffer.length) throw new RangeError('Truncated protobuf varint');
+    if (count === 10) throw new RangeError('Protobuf varint too long');
     byte = buffer[offset++];
+    if (count === 9 && byte > 1) throw new RangeError('Protobuf varint overflow');
     value |= BigInt(byte & 0x7f) << shift;
     shift += 7n;
+    count++;
   } while (byte & 0x80);
   return [value, offset];
 }
@@ -64,6 +68,7 @@ function decode(buffer) {
     let key;
     [key, offset] = readVarint(buffer, offset);
     const field = Number(key >> 3n);
+    if (!Number.isSafeInteger(field) || field <= 0) throw new RangeError('Invalid protobuf field number');
     const wireType = Number(key & 7n);
     let value;
     switch (wireType) {
@@ -78,8 +83,8 @@ function decode(buffer) {
       case WireType.LengthDelimited: {
         let length;
         [length, offset] = readVarint(buffer, offset);
+        if (length > BigInt(buffer.length - offset)) throw new RangeError('Truncated protobuf length-delimited field');
         const end = offset + Number(length);
-        if (end > buffer.length) throw new RangeError('Truncated protobuf length-delimited field');
         value = buffer.subarray(offset, end);
         offset = end;
         break;

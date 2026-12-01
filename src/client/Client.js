@@ -30,6 +30,7 @@ const Widget = require('../structures/Widget');
 const { resolveInviteCode, resolveGuildTemplateCode } = require('../util/DataResolver');
 const Events = require('../util/Events');
 const IntentsBitField = require('../util/IntentsBitField');
+const { clearInteractions } = require('../util/Interactions');
 const Status = require('../util/Status');
 const Sweepers = require('../util/Sweepers');
 const { stripRequestBody } = require('../util/UserProperties');
@@ -158,6 +159,7 @@ class Client extends BaseClient {
     this.readyTimestamp = null;
 
     this._destroyed = false;
+    this._remoteAuth = null;
   }
 
   /**
@@ -217,7 +219,9 @@ class Client extends BaseClient {
    */
   async login(token = this.token) {
     if (!token || typeof token !== 'string') throw new DiscordjsError(ErrorCodes.TokenInvalid);
-    this.token = token = token.replace(/^(Bot|Bearer)\s*/i, '');
+    token = token.replace(/^(Bot|Bearer)\s*/i, '');
+    if (!token) throw new DiscordjsError(ErrorCodes.TokenInvalid);
+    this.token = token;
     this.rest.setToken(token);
     if (this._destroyed) {
       this._destroyed = false;
@@ -227,7 +231,7 @@ class Client extends BaseClient {
     this.emit(Events.Debug, `Provided token: ${this._censoredToken}`);
 
     if (Object.keys(this.options.presence).length) {
-      this.options.ws.presence = this.presence._parse(this.options.presence);
+      this.options.ws.presence = new ClientPresence(this, this.options.presence)._parse(this.options.presence);
     } else {
       // Match Discord's web client default IDENTIFY presence so connecting doesn't force the account online.
       this.options.ws.presence ??= { activities: [], status: 'unknown', since: 0, afk: false };
@@ -372,7 +376,18 @@ class Client extends BaseClient {
    */
   async QRLogin(handlers = {}) {
     const RemoteAuth = require('./RemoteAuth');
-    const token = await new RemoteAuth(this).run(handlers);
+    this._remoteAuth?.destroy();
+    const remoteAuth = new RemoteAuth(this);
+    this._remoteAuth = remoteAuth;
+    let token;
+    try {
+      token = await remoteAuth.run(handlers);
+    } finally {
+      if (this._remoteAuth === remoteAuth) this._remoteAuth = null;
+    }
+    if (this._destroyed) {
+      throw new DiscordjsError(ErrorCodes.RemoteAuthFailed, 'client was destroyed');
+    }
     if (!token) throw new DiscordjsError(ErrorCodes.TokenInvalid);
     return this.login(token);
   }
@@ -422,13 +437,15 @@ class Client extends BaseClient {
   async destroy() {
     super.destroy();
 
+    this._destroyed = true;
+    this._remoteAuth?.destroy();
+    this._remoteAuth = null;
     this.sweepers.destroy();
     this.voice.destroy();
     await this.ws.destroy();
     this.token = null;
     this._clearAccountState();
     this.rest.setToken(null);
-    this._destroyed = true;
   }
 
   /**
@@ -447,7 +464,10 @@ class Client extends BaseClient {
     this.presences.cache.clear();
     this.calls.clear();
     this.streams._clear();
+    clearInteractions(this);
     this.voice.callChannelId = null;
+    this.presence = new ClientPresence(this, this.options.presence);
+    delete this.options.ws.presence;
   }
 
   /**
@@ -691,9 +711,6 @@ class Client extends BaseClient {
     if (typeof options.makeCache !== 'function') {
       throw new DiscordjsTypeError(ErrorCodes.ClientInvalidOption, 'makeCache', 'a function');
     }
-    if (typeof options.sweepers !== 'object' || options.sweepers === null) {
-      throw new DiscordjsTypeError(ErrorCodes.ClientInvalidOption, 'sweepers', 'an object');
-    }
     if (!Array.isArray(options.partials)) {
       throw new DiscordjsTypeError(ErrorCodes.ClientInvalidOption, 'partials', 'an Array');
     }
@@ -708,15 +725,6 @@ class Client extends BaseClient {
       options.allowedMentions === null
     ) {
       throw new DiscordjsTypeError(ErrorCodes.ClientInvalidOption, 'allowedMentions', 'an object');
-    }
-    if (typeof options.presence !== 'object' || options.presence === null) {
-      throw new DiscordjsTypeError(ErrorCodes.ClientInvalidOption, 'presence', 'an object');
-    }
-    if (typeof options.ws !== 'object' || options.ws === null) {
-      throw new DiscordjsTypeError(ErrorCodes.ClientInvalidOption, 'ws', 'an object');
-    }
-    if (typeof options.rest !== 'object' || options.rest === null) {
-      throw new DiscordjsTypeError(ErrorCodes.ClientInvalidOption, 'rest', 'an object');
     }
     if (typeof options.jsonTransformer !== 'function') {
       throw new DiscordjsTypeError(ErrorCodes.ClientInvalidOption, 'jsonTransformer', 'a function');

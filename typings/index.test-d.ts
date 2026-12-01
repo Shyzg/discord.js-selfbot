@@ -56,7 +56,6 @@ import {
   AttachmentBuilder,
   type AuditLogChange,
   AuthorizingIntegrationOwners,
-  AutoModerationActionExecution,
   AutoModerationRule,
   AutoModerationRuleManager,
   ButtonBuilder,
@@ -247,18 +246,6 @@ if (client.isReady()) {
   expectType<Client>(client);
 }
 
-client.on('autoModerationActionExecution', autoModerationActionExecution =>
-  expectType<AutoModerationActionExecution>(autoModerationActionExecution),
-);
-
-client.on('autoModerationRuleCreate', ({ client }) => expectType<Client<true>>(client));
-client.on('autoModerationRuleDelete', ({ client }) => expectType<Client<true>>(client));
-
-client.on('autoModerationRuleUpdate', (oldAutoModerationRule, { client: newClient }) => {
-  expectType<Client<true>>(oldAutoModerationRule!.client);
-  expectType<Client<true>>(newClient);
-});
-
 client.on('channelCreate', ({ client }) => expectType<Client<true>>(client));
 client.on('channelDelete', ({ client }) => expectType<Client<true>>(client));
 client.on('channelPinsUpdate', ({ client }, date) => {
@@ -326,9 +313,6 @@ client.on('guildUpdate', ({ client: oldClient }, { client: newClient }) => {
   expectType<Client<true>>(oldClient);
   expectType<Client<true>>(newClient);
 });
-
-client.on('inviteCreate', ({ client }) => expectType<Client<true>>(client));
-client.on('inviteDelete', ({ client }) => expectType<Client<true>>(client));
 
 // This is to check that stuff is the right type
 declare const assertIsMessage: (m: Promise<Message>) => void;

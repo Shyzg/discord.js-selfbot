@@ -7,6 +7,7 @@ class ChannelDeleteAction extends Action {
   handle(data) {
     const client = this.client;
     const channel = client.channels.cache.get(data.id);
+    client.calls.delete(data.id);
 
     if (channel) {
       client.channels._remove(channel.id);

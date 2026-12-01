@@ -55,16 +55,31 @@ class VoiceStateUpdate extends Action {
     const client = this.client;
     // The client user's own state drives a DM voice connection, even before CALL_CREATE caches the call.
     if (data.user_id === client.user?.id) client.voice.onCallVoiceStateUpdate(data);
-    // A leave carries no channel: find the call the user was in.
-    const call = client.calls.get(data.channel_id) ?? client.calls.find(cached => cached.voiceStates.has(data.user_id));
+    if (data.channel_id === null) {
+      // A leave carries no channel: find the call the user was in.
+      const call = client.calls.find(cached => cached.voiceStates.has(data.user_id));
+      if (!call) return;
+      const oldState = call.voiceStates.get(data.user_id) ?? null;
+      const newState = callVoiceState(data);
+      call.voiceStates.delete(data.user_id);
+      client.emit(Events.CallVoiceStateUpdate, oldState, newState, call);
+      return;
+    }
+    const call = client.calls.get(data.channel_id);
+    // Moving to another call (even an uncached one) means leaving any prior cached call.
+    for (const other of client.calls.values()) {
+      if (other === call || !other.voiceStates.has(data.user_id)) continue;
+      const oldOther = other.voiceStates.get(data.user_id);
+      other.voiceStates.delete(data.user_id);
+      if (!call) {
+        client.emit(Events.CallVoiceStateUpdate, oldOther, callVoiceState({ ...data, channel_id: null }), other);
+      }
+    }
     if (!call) return;
-    // Moving to this call also means leaving any other one.
-    for (const other of client.calls.values()) if (other !== call) other.voiceStates.delete(data.user_id);
 
     const oldState = call.voiceStates.get(data.user_id) ?? null;
     const newState = callVoiceState(data);
-    if (newState.channelId) call.voiceStates.set(data.user_id, newState);
-    else call.voiceStates.delete(data.user_id);
+    call.voiceStates.set(data.user_id, newState);
     /**
      * Emitted when someone joins, leaves or changes their voice state in a DM or group DM call (user accounts only).
      * @event Client#callVoiceStateUpdate

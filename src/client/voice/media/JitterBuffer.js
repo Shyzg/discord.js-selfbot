@@ -117,6 +117,10 @@ class JitterBuffer {
         this.waitingSince = null;
         continue;
       }
+      if (this.packets.size === 0) {
+        this.waitingSince = null;
+        break;
+      }
       this.waitingSince ??= now;
       if (now - this.waitingSince < this.maxDelay) break;
       const start = this.nextFrameStart();

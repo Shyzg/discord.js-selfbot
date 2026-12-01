@@ -52,8 +52,6 @@ import {
   GatewayGuildBanAddDispatchData,
   GatewayGuildMemberAddDispatchData,
   GatewayGuildMemberUpdateDispatchData,
-  GatewayInviteCreateDispatchData,
-  GatewayInviteDeleteDispatchData,
   GatewayMessageReactionAddDispatchData,
   GatewayMessageUpdateDispatchData,
   GatewayPresenceUpdate,
@@ -68,7 +66,7 @@ import {
   RESTPostAPIWebhookWithTokenJSONBody,
   Snowflake,
 } from 'discord-api-types/v10';
-import { Guild, GuildChannel, PermissionOverwrites } from './index.js';
+import { PermissionOverwrites } from './index.js';
 
 export type RawActivityData = GatewayActivity;
 
@@ -126,11 +124,7 @@ export type RawGuildTemplateData = APITemplate;
 
 export type RawIntegrationData = APIGuildIntegration;
 
-export type RawInviteData =
-  | APIExtendedInvite
-  | APIInvite
-  | (GatewayInviteCreateDispatchData & { channel: GuildChannel; guild: Guild })
-  | (GatewayInviteDeleteDispatchData & { channel: GuildChannel; guild: Guild });
+export type RawInviteData = APIExtendedInvite | APIInvite;
 
 export type RawInviteStageInstance = APIInviteStageInstance;
 

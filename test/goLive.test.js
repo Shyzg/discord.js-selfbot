@@ -666,6 +666,7 @@ test('play paces IVF and timed frames by their own time, and refuses what it can
   await assert.rejects(broadcast.play(Readable.from([{ data: 'a frame', time: 0 }])), { code: 'StreamInputInvalid' });
   assert.equal(broadcast.playing, false);
   broadcast.end();
+  dispatch('STREAM_DELETE', { stream_key: 'guild:10:11:1', reason: 'user_requested' });
   ops.length = 0;
 
   // An H264 timed frame is a whole access unit.
@@ -677,6 +678,7 @@ test('play paces IVF and timed frames by their own time, and refuses what it can
   await second.play(Readable.from([{ data: annexB([SPS, PPS, idrSlice(50)], [0, 0, 1]), time: 0 }]));
   assert.deepEqual(media[1].frames[0].types, [7, 8, 5]);
   second.end();
+  dispatch('STREAM_DELETE', { stream_key: 'guild:10:11:1', reason: 'user_requested' });
 
   // The server wants another codec than the input's.
   const create = client.streams._createConnection;

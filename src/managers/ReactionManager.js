@@ -48,12 +48,13 @@ class ReactionManager extends CachedManager {
 
   /**
    * Resolves a {@link MessageReactionResolvable} to a {@link MessageReaction} id.
-   * @method resolveId
-   * @memberof ReactionManager
-   * @instance
    * @param {MessageReactionResolvable} reaction The MessageReaction to resolve
    * @returns {?Snowflake}
    */
+  resolveId(reaction) {
+    if (reaction instanceof this.holds) return reaction.emoji.id ?? reaction.emoji.name;
+    return super.resolveId(reaction);
+  }
 
   /**
    * Removes all reactions from a message.

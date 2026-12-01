@@ -10,19 +10,20 @@ class PresenceUpdateAction extends Action {
     if (!user && ('username' in data.user || this.client.options.partials.includes(Partials.User))) {
       user = this.client.users._add(data.user);
     }
-    if (!user) return;
-
-    if (data.user.username) {
-      if (!user._equals(data.user)) this.client.actions.UserUpdate.handle(data.user);
-    }
 
     const guild = this.client.guilds.cache.get(data.guild_id);
     // No guild_id: the overall presence of a friend, implicit relationship or DM recipient (user accounts only).
     const presences = guild?.presences ?? (data.guild_id ? null : this.client.presences);
     if (!presences) return;
+    if (!user && guild) return;
 
-    const oldPresence = presences.cache.get(user.id)?._clone() ?? null;
-    if (guild && !guild.members.cache.has(user.id) && data.status !== 'offline') {
+    if (user && data.user.username) {
+      if (!user._equals(data.user)) this.client.actions.UserUpdate.handle(data.user);
+    }
+
+    const userId = user?.id ?? data.user.id;
+    const oldPresence = presences.cache.get(userId)?._clone() ?? null;
+    if (guild && !guild.members.cache.has(userId) && data.status !== 'offline') {
       const member = guild.members._add({
         user,
         deaf: false,

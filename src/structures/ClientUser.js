@@ -99,7 +99,7 @@ class ClientUser extends User {
       this.mfaEnabled ??= null;
     }
 
-    if ('token' in data) {
+    if (typeof data.token === 'string' && data.token) {
       this.client.token = data.token;
       this.client.rest.setToken(data.token);
     }

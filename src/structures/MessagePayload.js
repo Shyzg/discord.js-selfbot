@@ -4,7 +4,7 @@ const { Buffer } = require('node:buffer');
 const { isJSONEncodable } = require('@discordjs/util');
 const { DiscordSnowflake } = require('@sapphire/snowflake');
 const { MessageReferenceType } = require('discord-api-types/v10');
-const { DiscordjsError, DiscordjsRangeError, ErrorCodes } = require('../errors');
+const { DiscordjsError, DiscordjsRangeError, DiscordjsTypeError, ErrorCodes } = require('../errors');
 const { resolveFile } = require('../util/DataResolver');
 const MessageFlagsBitField = require('../util/MessageFlagsBitField');
 const { basename, verifyString, resolvePartialEmoji } = require('../util/Util');
@@ -134,6 +134,14 @@ class MessagePayload {
       }
     }
 
+    // User accounts cannot send embeds or components (bot-only); fail clearly instead of Discord's 50006/50035.
+    if (!isWebhook && this.options.embeds?.length) {
+      throw new DiscordjsError(ErrorCodes.MessageEmbedsUserAccount);
+    }
+    if (!isWebhook && this.options.components?.length) {
+      throw new DiscordjsError(ErrorCodes.MessageComponentsUserAccount);
+    }
+
     const components = this.options.components?.map(component =>
       isJSONEncodable(component) ? component.toJSON() : this.target.client.options.jsonTransformer(component),
     );
@@ -167,6 +175,9 @@ class MessagePayload {
     let message_reference;
     if (this.options.reply && typeof this.options.reply === 'object') {
       const reference = this.options.reply.messageReference;
+      if (!reference) {
+        throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'reply.messageReference', 'MessageResolvable');
+      }
       const message_id = this.isMessage ? (reference.id ?? reference) : this.target.messages.resolveId(reference);
       if (message_id) {
         message_reference = {
@@ -178,6 +189,9 @@ class MessagePayload {
 
     if (this.options.forward && typeof this.options.forward === 'object') {
       const reference = this.options.forward.message;
+      if (!reference) {
+        throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'forward.message', 'MessageResolvable');
+      }
       const channel_id = reference.channelId ?? this.target.client.channels.resolveId(this.options.forward.channel);
       const guild_id = reference.guildId ?? this.target.client.guilds.resolveId(this.options.forward.guild);
       const message_id = this.target.messages.resolveId(reference);
@@ -228,14 +242,6 @@ class MessagePayload {
             base_mix: this.options.sharedClientTheme.baseMix,
             base_theme: this.options.sharedClientTheme.baseTheme,
           };
-    }
-
-    // User accounts cannot send embeds or components (bot-only); fail clearly instead of Discord's 50006/50035.
-    if (!isWebhook && this.options.embeds?.length) {
-      throw new DiscordjsError(ErrorCodes.MessageEmbedsUserAccount);
-    }
-    if (!isWebhook && this.options.components?.length) {
-      throw new DiscordjsError(ErrorCodes.MessageComponentsUserAccount);
     }
 
     this.body = {
@@ -298,7 +304,11 @@ class MessagePayload {
     };
 
     const ownAttachment =
-      !fileLike || typeof fileLike === 'string' || fileLike instanceof Buffer || typeof fileLike.pipe === 'function';
+      !fileLike ||
+      typeof fileLike === 'string' ||
+      fileLike instanceof Buffer ||
+      typeof fileLike.pipe === 'function' ||
+      typeof fileLike[Symbol.asyncIterator] === 'function';
     if (ownAttachment) {
       attachment = fileLike;
       name = findName(attachment);

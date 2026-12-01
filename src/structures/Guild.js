@@ -164,6 +164,8 @@ class Guild extends AnonymousGuild {
     if ('icon' in data) this.icon = data.icon;
     if ('unavailable' in data) {
       this.available = !data.unavailable;
+    } else if ('channels' in data) {
+      this.available = true;
     } else {
       this.available ??= true;
     }
@@ -408,6 +410,11 @@ class Guild extends AnonymousGuild {
     }
 
     if (data.channels) {
+      const incoming = new Set(data.channels.map(raw => raw.id));
+      for (const rawThread of data.threads ?? []) incoming.add(rawThread.id);
+      for (const id of [...this.channels.cache.keys()]) {
+        if (!incoming.has(id)) this.client.channels._remove(id);
+      }
       this.channels.cache.clear();
       for (const rawChannel of data.channels) {
         this.client.channels._add(rawChannel, this);
@@ -1224,7 +1231,6 @@ class Guild extends AnonymousGuild {
    * @param {GuildMemberResolvable} owner The new owner of the guild
    * @param {string} [reason] Reason for setting the new owner
    * @returns {Promise<Guild>}
-   * @deprecated API related to guild ownership may no longer be used.
    */
   setOwner(owner, reason) {
     return this.edit({ owner, reason });
@@ -1354,7 +1360,7 @@ class Guild extends AnonymousGuild {
     await this.client.rest.patch(Routes.guildWidgetSettings(this.id), {
       body: {
         enabled: settings.enabled,
-        channel_id: this.channels.resolveId(settings.channel),
+        channel_id: settings.channel === undefined ? undefined : this.channels.resolveId(settings.channel),
       },
       reason,
     });
@@ -1367,7 +1373,6 @@ class Guild extends AnonymousGuild {
    * @param {GuildMFALevel} level The MFA level
    * @param {string} [reason] Reason for changing the guild's MFA level
    * @returns {Promise<Guild>}
-   * @deprecated API related to guild ownership may no longer be used.
    */
   async setMFALevel(level, reason) {
     await this.client.rest.post(Routes.guildMFA(this.id), {
@@ -1397,7 +1402,6 @@ class Guild extends AnonymousGuild {
   /**
    * Deletes the guild.
    * @returns {Promise<Guild>}
-   * @deprecated API related to guild ownership may no longer be used.
    * @example
    * // Delete a guild
    * guild.delete()

@@ -31,7 +31,7 @@ const getMediaChannel = lazy(() => require('../structures/MediaChannel'));
  * @returns {BaseChannel} Any kind of channel.
  * @ignore
  */
-function createChannel(client, data, guild, { allowUnknownGuild } = {}) {
+function createChannel(client, data, guild, { allowUnknownGuild, cache = true } = {}) {
   let channel;
   if (!data.guild_id && !guild) {
     if ((data.recipients && data.type !== ChannelType.GroupDM) || data.type === ChannelType.DM) {
@@ -68,7 +68,7 @@ function createChannel(client, data, guild, { allowUnknownGuild } = {}) {
         case ChannelType.PublicThread:
         case ChannelType.PrivateThread: {
           channel = new (getThreadChannel())(guild, data, client);
-          if (!allowUnknownGuild) channel.parent?.threads.cache.set(channel.id, channel);
+          if (cache && !allowUnknownGuild) channel.parent?.threads.cache.set(channel.id, channel);
           break;
         }
         case ChannelType.GuildDirectory:
@@ -81,7 +81,7 @@ function createChannel(client, data, guild, { allowUnknownGuild } = {}) {
           channel = new (getMediaChannel())(guild, data, client);
           break;
       }
-      if (channel && !allowUnknownGuild) guild.channels?.cache.set(channel.id, channel);
+      if (channel && cache && !allowUnknownGuild) guild.channels?.cache.set(channel.id, channel);
     }
   }
   return channel;

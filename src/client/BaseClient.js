@@ -19,6 +19,13 @@ class BaseClient extends EventEmitter {
       throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'options', 'object', true);
     }
 
+    for (const key of ['presence', 'sweepers', 'ws', 'rest']) {
+      const value = options[key];
+      if (value !== undefined && (typeof value !== 'object' || value === null || Array.isArray(value))) {
+        throw new DiscordjsTypeError(ErrorCodes.ClientInvalidOption, key, 'an object');
+      }
+    }
+
     const defaultOptions = Options.createDefault();
     /**
      * The options the client was instantiated with
@@ -45,7 +52,21 @@ class BaseClient extends EventEmitter {
       },
     };
 
-    // Attach a per-client web-client fingerprint to every request and send the raw user token (no `Bot ` scheme).
+    this._initUserHeaders();
+
+    /**
+     * The REST manager of the client
+     * @type {REST}
+     */
+    this.rest = new REST(this.options.rest);
+  }
+
+  /**
+   * Attaches a per-client web-client fingerprint to outgoing REST requests and strips the `Bot ` scheme.
+   * Overridden as a no-op by {@link WebhookClient}, which does not authenticate as a user account.
+   * @private
+   */
+  _initUserHeaders() {
     const { createUserProperties, fixUserRequestHeaders } = require('../util/UserProperties');
     const userProperties = createUserProperties();
     Object.defineProperty(this, '_userProperties', { value: userProperties });
@@ -55,12 +76,6 @@ class BaseClient extends EventEmitter {
       fixUserRequestHeaders(init.headers);
       return inner(url, init);
     };
-
-    /**
-     * The REST manager of the client
-     * @type {REST}
-     */
-    this.rest = new REST(this.options.rest);
   }
 
   /**

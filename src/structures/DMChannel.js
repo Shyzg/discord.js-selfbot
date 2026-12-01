@@ -43,6 +43,8 @@ class DMChannel extends BaseChannel {
           this.client.users._add(recipient);
         }
       }
+    } else {
+      this.recipientIds ??= [];
     }
 
     if ('last_message_id' in data) {
@@ -82,7 +84,7 @@ class DMChannel extends BaseChannel {
    */
   get recipientId() {
     // To not be a breaking change this returns the arbitrary first id if this is not a DMChannel with the client user
-    return this.recipientIds.find(recipientId => recipientId !== this.client.user.id) ?? this.recipientIds[0];
+    return this.recipientIds.find(recipientId => recipientId !== this.client.user?.id) ?? this.recipientIds[0];
   }
 
   /**
@@ -121,7 +123,11 @@ class DMChannel extends BaseChannel {
    * @returns {Promise<DMChannel>}
    */
   fetch(force = true) {
-    return this.client.users.createDM(this.recipientId, { force });
+    const { recipientId } = this;
+    if (!recipientId || recipientId === this.client.user?.id) {
+      return this.client.channels.fetch(this.id, { force });
+    }
+    return this.client.users.createDM(recipientId, { force });
   }
 
   /**

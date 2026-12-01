@@ -145,7 +145,15 @@ class Sweepers {
    * @returns {number} Amount of presences that were removed from the caches
    */
   sweepPresences(filter) {
-    return this._sweepGuildDirectProp('presences', filter).items;
+    if (typeof filter !== 'function') {
+      throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'filter', 'function');
+    }
+    const { items } = this._sweepGuildDirectProp('presences', filter);
+    const globalPresences = this.client.presences.cache.sweep(filter);
+    if (globalPresences > 0) {
+      this.client.emit(Events.CacheSweep, `Swept ${globalPresences} client presences.`);
+    }
+    return items + globalPresences;
   }
 
   /**
@@ -420,12 +428,19 @@ class Sweepers {
     if (typeof props !== 'object' || props === null) {
       throw new DiscordjsTypeError(ErrorCodes.InvalidType, `sweepers.${key}`, 'object', true);
     }
-    if (typeof props.interval !== 'number') {
+    if (typeof props.interval !== 'number' || Number.isNaN(props.interval)) {
       throw new DiscordjsTypeError(ErrorCodes.InvalidType, `sweepers.${key}.interval`, 'number');
+    }
+    if (props.interval !== Infinity && props.interval * 1_000 > 0x7fffffff) {
+      throw new DiscordjsTypeError(
+        ErrorCodes.InvalidType,
+        `sweepers.${key}.interval`,
+        'finite number <= 2147483 (or Infinity)',
+      );
     }
     // Invites, Messages, and Threads can be provided a lifetime parameter, which we use to generate the filter
     if (['invites', 'messages', 'threads'].includes(key) && !('filter' in props)) {
-      if (typeof props.lifetime !== 'number') {
+      if (typeof props.lifetime !== 'number' || Number.isNaN(props.lifetime)) {
         throw new DiscordjsTypeError(ErrorCodes.InvalidType, `sweepers.${key}.lifetime`, 'number');
       }
       return;
@@ -443,7 +458,7 @@ class Sweepers {
    * @private
    */
   _initInterval(intervalKey, sweepKey, opts) {
-    if (opts.interval <= 0 || opts.interval === Infinity) return;
+    if (!Number.isFinite(opts.interval) || opts.interval <= 0 || opts.interval * 1_000 > 0x7fffffff) return;
     this.intervals[intervalKey] = setInterval(() => {
       const sweepFn = opts.filter();
       if (sweepFn === null) return;

@@ -73,7 +73,11 @@ class ClientPresence extends Presence {
           url: activity.url,
         });
       }
-    } else if (!activities && (status || afk || since) && this.activities.length) {
+    } else if (
+      !activities &&
+      (status !== undefined || afk !== undefined || since !== undefined) &&
+      this.activities.length
+    ) {
       data.activities.push(
         ...this.activities.map(activity => ({
           name: activity.name,

@@ -171,18 +171,3 @@ module.exports = Options;
  * @external RESTOptions
  * @see {@link https://discord.js.org/docs/packages/rest/stable/RESTOptions:Interface}
  */
-
-/**
- * @external WSWebSocketManager
- * @see {@link https://discord.js.org/docs/packages/ws/stable/WebSocketManager:Class}
- */
-
-/**
- * @external IShardingStrategy
- * @see {@link https://discord.js.org/docs/packages/ws/stable/IShardingStrategy:Interface}
- */
-
-/**
- * @external IIdentifyThrottler
- * @see {@link https://discord.js.org/docs/packages/ws/stable/IIdentifyThrottler:Interface}
- */

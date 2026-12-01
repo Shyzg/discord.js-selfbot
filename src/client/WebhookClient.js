@@ -58,6 +58,8 @@ class WebhookClient extends BaseClient {
     Object.defineProperty(this, 'token', { value: token, writable: true, configurable: true });
   }
 
+  _initUserHeaders() {}
+
   /**
    * The options the webhook client was instantiated with.
    * @type {WebhookClientOptions}

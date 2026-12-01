@@ -158,8 +158,9 @@ class WebSocketShard extends EventEmitter {
     // Step 2. Don't hold ready for unavailable guilds: for users they are outages or geo-restricted guilds that may
     // never load, and any that do arrive later as GUILD_CREATE. Mark the shard ready on the next tick.
     this.readyTimeout = setTimeout(() => {
-      this.debug(['Not waiting for unavailable guilds.', `Unavailable guild count: ${this.expectedGuilds.size}`]);
       this.readyTimeout = null;
+      if (this.status !== Status.WaitingForGuilds || this.manager.destroyed) return;
+      this.debug(['Not waiting for unavailable guilds.', `Unavailable guild count: ${this.expectedGuilds.size}`]);
       this.status = Status.Ready;
       this.emit(WebSocketShardEvents.AllReady, this.expectedGuilds);
     }, 0).unref();

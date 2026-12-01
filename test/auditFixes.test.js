@@ -924,22 +924,22 @@ test('AttachmentBuilder spoiler edge cases, non-mutating role-manager clone, and
   await client.destroy();
 });
 
-test('Group DM invites, voice routing/eviction, and voiceAdapterCreator shard errors are handled safely', async () => {
+test('dead bot-only invite/automod events are removed, and voice routing/eviction and voiceAdapterCreator shard errors are handled safely', async () => {
   const client = new Client();
   client.user = new ClientUser(client, { id: '100', username: 'me' });
-  client.channels._add({ id: '500', type: ChannelType.GroupDM, recipients: [] });
 
-  const emitted = [];
-  client.on(Events.InviteCreate, invite => emitted.push(['create', invite]));
-  client.on(Events.InviteDelete, invite => emitted.push(['delete', invite]));
-  client.actions.InviteCreate.handle({ channel_id: '500', code: 'gdm123' });
-  client.actions.InviteDelete.handle({ channel_id: '500', code: 'gdm123' });
-  assert.equal(emitted.length, 2);
-  assert.equal(emitted[0][0], 'create');
-  assert.ok(emitted[0][1] instanceof Invite);
-  assert.equal(emitted[0][1].code, 'gdm123');
-  assert.equal(emitted[1][0], 'delete');
-  assert.equal(emitted[1][1].code, 'gdm123');
+  for (const dead of [
+    'AutoModerationActionExecution',
+    'AutoModerationRuleCreate',
+    'AutoModerationRuleDelete',
+    'AutoModerationRuleUpdate',
+    'InviteCreate',
+    'InviteDelete',
+  ]) {
+    assert.equal(dead in Events, false);
+    assert.equal(dead in client.actions, false);
+  }
+  assert.equal('AutoModerationActionExecution' in require('../src'), false);
 
   const guild = client.guilds._add({ id: '1', properties: { name: 'G' }, shardId: 0 });
   const voiceUpdates = [];
