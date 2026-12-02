@@ -39,7 +39,8 @@ class IvfReader {
    * @returns {Array<{ data: Buffer, time: number }>} The frames completed, with their time in milliseconds
    */
   push(chunk) {
-    this.data = this.data.length ? Buffer.concat([this.data, chunk]) : Buffer.from(chunk);
+    const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    this.data = this.data.length ? Buffer.concat([this.data, incoming]) : incoming;
     const frames = [];
     if (!this.header) {
       if (this.data.length < HEADER_LENGTH) return frames;

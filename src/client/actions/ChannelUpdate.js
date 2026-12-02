@@ -26,6 +26,7 @@ class ChannelUpdateAction extends Action {
         channel = newChannel;
         this.client.channels.cache.set(channel.id, channel);
       }
+      this.client.channels._indexDM(channel);
 
       return {
         old,

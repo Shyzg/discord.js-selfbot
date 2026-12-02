@@ -6,9 +6,10 @@ const { test } = require('node:test');
 const { ChannelType } = require('discord-api-types/v10');
 const { Client, Events } = require('../src');
 const WebSocketShard = require('../src/client/websocket/WebSocketShard');
-const messageCreateHandler = require('../src/client/websocket/handlers/MESSAGE_CREATE');
-const readyHandler = require('../src/client/websocket/handlers/READY');
-const readySupplementalHandler = require('../src/client/websocket/handlers/READY_SUPPLEMENTAL');
+const handlers = require('../src/client/websocket/handlers');
+const messageCreateHandler = handlers.MESSAGE_CREATE;
+const readyHandler = handlers.READY;
+const readySupplementalHandler = handlers.READY_SUPPLEMENTAL;
 
 const self = { id: '1', username: 'u', discriminator: '0', global_name: 'U', avatar: null, bot: false };
 

@@ -19,7 +19,9 @@ class GuildMemberRemoveAction extends Action {
          * @event Client#guildMemberRemove
          * @param {GuildMember} member The member that has left/been kicked from the guild
          */
-        if (shard.status === Status.Ready) client.emit(Events.GuildMemberRemove, member);
+        if (shard.status === Status.Ready || shard.status === Status.Resuming) {
+          client.emit(Events.GuildMemberRemove, member);
+        }
       }
       guild.presences.cache.delete(data.user.id);
       guild.voiceStates.cache.delete(data.user.id);

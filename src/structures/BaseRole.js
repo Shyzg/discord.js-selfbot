@@ -1,6 +1,6 @@
 'use strict';
 
-const { roleMention } = require('@discordjs/formatters');
+const { roleMention } = require('@discordjs/builders');
 const { DiscordSnowflake } = require('@sapphire/snowflake');
 const Base = require('./Base');
 

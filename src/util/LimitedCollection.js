@@ -24,14 +24,14 @@ class LimitedCollection extends Collection {
     }
     const { maxSize = Infinity, keepOverLimit = null } = options;
 
-    if (typeof maxSize !== 'number') {
-      throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'maxSize', 'number');
+    if (typeof maxSize !== 'number' || Number.isNaN(maxSize) || maxSize < 0) {
+      throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'maxSize', 'non-negative number');
     }
     if (keepOverLimit !== null && typeof keepOverLimit !== 'function') {
       throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'keepOverLimit', 'function');
     }
 
-    super(iterable);
+    super();
 
     /**
      * The max size of the Collection.
@@ -44,6 +44,12 @@ class LimitedCollection extends Collection {
      * @type {?Function}
      */
     this.keepOverLimit = keepOverLimit;
+
+    if (iterable != null) {
+      for (const [key, value] of iterable) {
+        this.set(key, value);
+      }
+    }
   }
 
   set(key, value) {

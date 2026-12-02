@@ -267,7 +267,8 @@ test('guilds.subscribe sends op 37 in 100-guild frames and a re-identify READY s
   assert.deepEqual(sent[0].d.subscriptions['1000'], { typing: true, threads: false, activities: true });
 
   sent.length = 0;
-  handlers.READY(client, { d: { user: { id: '1', username: 'me' }, guilds: [] } }, readyShard);
+  const currentGuilds = Array.from({ length: 150 }, (_, index) => ({ id: String(1000 + index), name: `G${index}` }));
+  handlers.READY(client, { d: { user: { id: '1', username: 'me' }, guilds: currentGuilds } }, readyShard);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(sent.length, 2);
 

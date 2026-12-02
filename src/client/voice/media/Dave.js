@@ -11,9 +11,6 @@ const FAILURE_TOLERANCE = 36;
 
 let davey;
 
-// Every DAVE-encrypted frame ends with this marker.
-const isEncrypted = frame => frame.length >= 2 && frame[frame.length - 2] === 0xfa && frame[frame.length - 1] === 0xfa;
-
 /**
  * Loads `@snazzah/davey`, the DAVE (end-to-end encryption) library. It is an optional dependency, only needed for
  * Go Live media.
@@ -53,6 +50,7 @@ class DaveSession extends EventEmitter {
     this.consecutiveFailures = 0;
     this.reinitializing = false;
     this.session = null;
+    this.externalSender = null;
   }
 
   get ready() {
@@ -65,9 +63,11 @@ class DaveSession extends EventEmitter {
   }
 
   reinit() {
+    this.pendingTransitions.clear();
     if (this.protocolVersion > 0) {
       if (this.session) this.session.reinit(this.protocolVersion, this.userId, this.groupId);
       else this.session = new this.davey.DAVESession(this.protocolVersion, this.userId, this.groupId);
+      if (this.externalSender) this.setExternalSender(this.externalSender);
       this.emit('keyPackage', this.session.getSerializedKeyPackage());
     } else if (this.session) {
       this.session.reset();
@@ -76,8 +76,10 @@ class DaveSession extends EventEmitter {
   }
 
   setExternalSender(payload) {
+    this.externalSender = payload;
+    if (!this.session) return;
     try {
-      this.session?.setExternalSender(payload);
+      this.session.setExternalSender(payload);
     } catch (error) {
       if (this.listenerCount('error')) this.emit('error', error);
     }
@@ -100,15 +102,16 @@ class DaveSession extends EventEmitter {
     if (!this.pendingTransitions.has(transitionId)) return false;
     const oldVersion = this.protocolVersion;
     this.protocolVersion = this.pendingTransitions.get(transitionId);
+    this.pendingTransitions.delete(transitionId);
     if (oldVersion !== this.protocolVersion && this.protocolVersion === 0) {
       this.downgraded = true;
+      this.reinit();
     } else if (transitionId > 0 && this.downgraded) {
       this.downgraded = false;
       this.session?.setPassthroughMode(true, TRANSITION_EXPIRY);
     }
     this.reinitializing = false;
     this.lastTransitionId = transitionId;
-    this.pendingTransitions.delete(transitionId);
     return true;
   }
 
@@ -119,8 +122,8 @@ class DaveSession extends EventEmitter {
     }
   }
 
-  recoverFromInvalidTransition(transitionId) {
-    if (this.reinitializing) return;
+  recoverFromInvalidTransition(transitionId, force = false) {
+    if (this.reinitializing && !force) return;
     this.reinitializing = true;
     this.consecutiveFailures = 0;
     this.emit('invalidateTransition', transitionId);
@@ -166,7 +169,7 @@ class DaveSession extends EventEmitter {
       }
       return { transitionId, success: true };
     } catch {
-      this.recoverFromInvalidTransition(transitionId);
+      this.recoverFromInvalidTransition(transitionId, true);
       return { transitionId, success: false };
     }
   }
@@ -197,22 +200,34 @@ class DaveSession extends EventEmitter {
    */
   decrypt(mediaType, frame, userId) {
     if (this.isSilence(mediaType, frame)) return frame;
-    const canDecrypt = this.session?.ready && (this.protocolVersion !== 0 || this.session.canPassthrough(userId));
-    // An end-to-end encrypted frame (it ends with the DAVE marker) is useless until the group is ready.
-    if (!canDecrypt) return isEncrypted(frame) ? null : frame;
-    try {
-      const plain = this.session.decrypt(userId, mediaType, frame);
-      this.consecutiveFailures = 0;
-      return plain;
-    } catch {
-      if (!this.reinitializing && this.pendingTransitions.size === 0) {
-        this.consecutiveFailures++;
-        if (this.consecutiveFailures > FAILURE_TOLERANCE && this.lastTransitionId !== undefined) {
-          this.recoverFromInvalidTransition(this.lastTransitionId);
+    if (this.protocolVersion > 0) {
+      // Never accept plaintext while end-to-end encryption is active.
+      if (!this.session?.ready) return null;
+      try {
+        const plain = this.session.decrypt(userId, mediaType, frame);
+        this.consecutiveFailures = 0;
+        return plain;
+      } catch {
+        if (!this.reinitializing && this.pendingTransitions.size === 0) {
+          this.consecutiveFailures++;
+          if (this.consecutiveFailures > FAILURE_TOLERANCE && this.lastTransitionId !== undefined) {
+            this.recoverFromInvalidTransition(this.lastTransitionId);
+          }
         }
+        return null;
       }
-      return null;
     }
+    // Unencrypted (protocol version 0), except in-flight encrypted frames during downgrade passthrough.
+    if (this.session?.ready && this.session.canPassthrough(userId)) {
+      try {
+        const plain = this.session.decrypt(userId, mediaType, frame);
+        this.consecutiveFailures = 0;
+        return plain;
+      } catch {
+        return null;
+      }
+    }
+    return frame;
   }
 
   destroy() {

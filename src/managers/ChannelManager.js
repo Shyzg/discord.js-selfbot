@@ -1,6 +1,6 @@
 'use strict';
 
-const { Routes } = require('discord-api-types/v10');
+const { ChannelType, Routes } = require('discord-api-types/v10');
 const CachedManager = require('./CachedManager');
 const { DiscordjsTypeError, ErrorCodes } = require('../errors');
 const { BaseChannel } = require('../structures/BaseChannel');
@@ -17,6 +17,19 @@ class ChannelManager extends CachedManager {
 
   constructor(client, iterable) {
     super(client, BaseChannel, iterable);
+    Object.defineProperty(this, '_dmChannels', { value: new Map() });
+  }
+
+  _indexDM(channel) {
+    if (channel?.type !== ChannelType.DM) return;
+    const ids = channel.recipientIds ?? [];
+    if (ids.length === 1) {
+      this._dmChannels.set(ids[0], channel.id);
+    } else {
+      for (const recipientId of ids) {
+        if (recipientId !== this.client.user?.id) this._dmChannels.set(recipientId, channel.id);
+      }
+    }
   }
 
   /**
@@ -27,13 +40,17 @@ class ChannelManager extends CachedManager {
 
   _add(data, guild, { cache = true, allowUnknownGuild = false } = {}) {
     if (data instanceof BaseChannel) {
-      if (cache && !allowUnknownGuild) this.cache.set(data.id, data);
+      if (cache && !allowUnknownGuild) {
+        this.cache.set(data.id, data);
+        this._indexDM(data);
+      }
       return data;
     }
     const existing = this.cache.get(data.id);
     if (existing) {
       if (cache) {
         existing._patch(data);
+        this._indexDM(existing);
         guild?.channels?._add(existing);
         if (ThreadChannelTypes.includes(existing.type)) {
           existing.parent?.threads?._add(existing);
@@ -50,7 +67,10 @@ class ChannelManager extends CachedManager {
       return null;
     }
 
-    if (cache && !allowUnknownGuild) this.cache.set(channel.id, channel);
+    if (cache && !allowUnknownGuild) {
+      this.cache.set(channel.id, channel);
+      this._indexDM(channel);
+    }
 
     return channel;
   }
@@ -61,6 +81,12 @@ class ChannelManager extends CachedManager {
 
     for (const [code, invite] of channel?.guild?.invites.cache ?? []) {
       if (invite.channelId === id) channel.guild.invites.cache.delete(code);
+    }
+
+    if (channel?.type === ChannelType.DM) {
+      for (const recipientId of channel.recipientIds ?? []) {
+        if (this._dmChannels.get(recipientId) === id) this._dmChannels.delete(recipientId);
+      }
     }
 
     channel?.parent?.threads?.cache.delete(id);

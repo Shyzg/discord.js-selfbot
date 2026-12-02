@@ -127,18 +127,14 @@ class Client extends BaseClient {
      */
     this.presence = new ClientPresence(this, this.options.presence);
 
-    Object.defineProperty(this, 'token', { writable: true });
-    if (!this.token && 'DISCORD_TOKEN' in process.env) {
-      /**
-       * Authorization token for the logged in bot.
-       * If present, this defaults to `process.env.DISCORD_TOKEN` when instantiating the client
-       * <warn>This should be kept private at all times.</warn>
-       * @type {?string}
-       */
-      this.token = process.env.DISCORD_TOKEN;
-    } else {
-      this.token = null;
-    }
+    /**
+     * Authorization token for the logged in account.
+     * If present, this defaults to `process.env.DISCORD_TOKEN` when instantiating the client.
+     * <warn>This should be kept private at all times.</warn>
+     * @type {?string}
+     * @name Client#token
+     */
+    Object.defineProperty(this, 'token', { writable: true, value: process.env.DISCORD_TOKEN ?? null });
 
     /**
      * User that the client is logged in as
@@ -159,7 +155,10 @@ class Client extends BaseClient {
     this.readyTimestamp = null;
 
     this._destroyed = false;
+    this._destroying = null;
+    this._lifecycleId = 0;
     this._remoteAuth = null;
+    this._pendingWaits = new Set();
   }
 
   /**
@@ -211,6 +210,21 @@ class Client extends BaseClient {
   }
 
   /**
+   * Computes and stores the initial IDENTIFY presence payload from `options.presence`.
+   * @returns {Object}
+   * @private
+   */
+  _resolveIdentifyPresence() {
+    if (Object.keys(this.options.presence).length) {
+      this.options.ws.presence = new ClientPresence(this, this.options.presence)._parse(this.options.presence);
+    } else {
+      // Match Discord's web client default IDENTIFY presence so connecting doesn't force the account online.
+      this.options.ws.presence ??= { activities: [], status: 'unknown', since: 0, afk: false };
+    }
+    return this.options.ws.presence;
+  }
+
+  /**
    * Logs the client in, establishing a WebSocket connection to Discord.
    * @param {string} [token=this.token] Token of the account to log in with
    * @returns {Promise<string>} Token of the account used
@@ -221,6 +235,8 @@ class Client extends BaseClient {
     if (!token || typeof token !== 'string') throw new DiscordjsError(ErrorCodes.TokenInvalid);
     token = token.replace(/^(Bot|Bearer)\s*/i, '');
     if (!token) throw new DiscordjsError(ErrorCodes.TokenInvalid);
+    if (this._destroying) await this._destroying;
+    const lifecycle = this._lifecycleId;
     this.token = token;
     this.rest.setToken(token);
     if (this._destroyed) {
@@ -230,20 +246,16 @@ class Client extends BaseClient {
     }
     this.emit(Events.Debug, `Provided token: ${this._censoredToken}`);
 
-    if (Object.keys(this.options.presence).length) {
-      this.options.ws.presence = new ClientPresence(this, this.options.presence)._parse(this.options.presence);
-    } else {
-      // Match Discord's web client default IDENTIFY presence so connecting doesn't force the account online.
-      this.options.ws.presence ??= { activities: [], status: 'unknown', since: 0, afk: false };
-    }
+    this._resolveIdentifyPresence();
 
     this.emit(Events.Debug, 'Preparing to connect to the gateway...');
 
     try {
       await this.ws.connect();
+      if (this._lifecycleId !== lifecycle) throw new Error('Client was destroyed while connecting.');
       return this.token;
     } catch (error) {
-      await this.destroy();
+      await this.destroy().catch(() => {});
       throw error;
     }
   }
@@ -266,23 +278,16 @@ class Client extends BaseClient {
    * await client.normalLogin('user@example.com', 'password', { totpSecret: 'JBSWY3DP...' });
    */
   async normalLogin(login, password, { totpSecret, captcha, mfa } = {}) {
+    const lifecycle = this._lifecycleId;
     const body = { login, password, undelete: false, login_source: null, gift_code_sku_id: null };
-    const token = await this._passwordLogin(body, captcha)
+    const token = await this._captchaRequest('post', '/auth/login', { body, auth: false }, captcha)
       .then(data => this._completeMfa(data, { totpSecret, mfa }))
       .catch(stripRequestBody);
+    if (this._lifecycleId !== lifecycle) {
+      throw new Error('Client was destroyed before login completed.');
+    }
     if (!token) throw new DiscordjsError(ErrorCodes.TokenInvalid);
     return this.login(token);
-  }
-
-  /**
-   * Posts credentials to the login endpoint, retrying once through the captcha handler if challenged.
-   * @param {Object} body The login request body
-   * @param {?Function} captcha The captcha handler
-   * @returns {Promise<Object>} The login response
-   * @private
-   */
-  _passwordLogin(body, captcha) {
-    return this._captchaRequest('post', '/auth/login', { body, auth: false }, captcha);
   }
 
   /**
@@ -375,6 +380,7 @@ class Client extends BaseClient {
    * await client.QRLogin({ onQRCode: url => console.log('Scan to log in:', url) });
    */
   async QRLogin(handlers = {}) {
+    const lifecycle = this._lifecycleId;
     const RemoteAuth = require('./RemoteAuth');
     this._remoteAuth?.destroy();
     const remoteAuth = new RemoteAuth(this);
@@ -385,7 +391,7 @@ class Client extends BaseClient {
     } finally {
       if (this._remoteAuth === remoteAuth) this._remoteAuth = null;
     }
-    if (this._destroyed) {
+    if (this._lifecycleId !== lifecycle) {
       throw new DiscordjsError(ErrorCodes.RemoteAuthFailed, 'client was destroyed');
     }
     if (!token) throw new DiscordjsError(ErrorCodes.TokenInvalid);
@@ -407,8 +413,12 @@ class Client extends BaseClient {
    * await client.passkeyLogin({ credentialId: pk.credentialId, privateKey: pk.keyValue, userHandle: pk.userHandle });
    */
   async passkeyLogin(passkey) {
+    const lifecycle = this._lifecycleId;
     const { buildAssertion } = require('./Passkey');
     const start = await this.rest.post('/auth/conditional/start', { auth: false });
+    if (this._lifecycleId !== lifecycle) {
+      throw new Error('Client was destroyed before login completed.');
+    }
     const { challenge, rpId } = JSON.parse(start.challenge).publicKey;
     const credential = buildAssertion(passkey, rpId ?? 'discord.com', challenge);
     const { token } = await this.rest
@@ -417,6 +427,9 @@ class Client extends BaseClient {
         body: { credential, ticket: start.ticket },
       })
       .catch(stripRequestBody);
+    if (this._lifecycleId !== lifecycle) {
+      throw new Error('Client was destroyed before login completed.');
+    }
     if (!token) throw new DiscordjsError(ErrorCodes.TokenInvalid);
     return this.login(token);
   }
@@ -435,17 +448,27 @@ class Client extends BaseClient {
    * @returns {Promise<void>}
    */
   async destroy() {
-    super.destroy();
+    if (this._destroying) return this._destroying;
+    const run = (async () => {
+      super.destroy();
 
-    this._destroyed = true;
-    this._remoteAuth?.destroy();
-    this._remoteAuth = null;
-    this.sweepers.destroy();
-    this.voice.destroy();
-    await this.ws.destroy();
-    this.token = null;
-    this._clearAccountState();
-    this.rest.setToken(null);
+      this._lifecycleId++;
+      this._destroyed = true;
+      this._remoteAuth?.destroy();
+      this._remoteAuth = null;
+      this.sweepers.destroy();
+      this.voice.destroy();
+      try {
+        await this.ws.destroy();
+      } finally {
+        this.token = null;
+        this._clearAccountState();
+        this.rest.setToken(null);
+        if (this._destroying === run) this._destroying = null;
+      }
+    })();
+    this._destroying = run;
+    return run;
   }
 
   /**
@@ -453,11 +476,14 @@ class Client extends BaseClient {
    * @private
    */
   _clearAccountState() {
+    for (const cancel of [...this._pendingWaits]) cancel();
+    this._pendingWaits.clear();
     this.readyTimestamp = null;
     this.user = null;
     this.application = null;
     this.guilds.cache.clear();
     this.channels.cache.clear();
+    this.channels._dmChannels?.clear();
     this.users.cache.clear();
     this.users.notes.clear();
     this.relationships.cache.clear();
@@ -468,6 +494,7 @@ class Client extends BaseClient {
     this.voice.callChannelId = null;
     this.presence = new ClientPresence(this, this.options.presence);
     delete this.options.ws.presence;
+    this._refreshUserHeaders();
   }
 
   /**
@@ -538,13 +565,16 @@ class Client extends BaseClient {
       const done = entity => {
         clearTimeout(timeout);
         this.off(event, listener);
+        this._pendingWaits.delete(cancel);
         this.decrementMaxListeners();
         resolve(entity);
       };
+      const cancel = () => done(null);
       const listener = entity => {
         if (entity.id === id) done(entity);
       };
       const timeout = setTimeout(() => done(null), 10_000).unref();
+      this._pendingWaits.add(cancel);
       this.incrementMaxListeners();
       this.on(event, listener);
     });

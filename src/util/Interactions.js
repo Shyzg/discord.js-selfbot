@@ -40,10 +40,13 @@ async function fetchCommandIndex(client, route) {
     commandIndexCaches.set(client, cache);
   }
   const now = Date.now();
+  for (const [key, entry] of cache) {
+    if (entry.expiresAt <= now) cache.delete(key);
+  }
   const cached = cache.get(route);
-  if (cached && cached.expiresAt > now) return cached.data;
+  if (cached) return cached.data;
   const data = await client.rest.get(route);
-  cache.set(route, { data, expiresAt: now + COMMAND_INDEX_TTL });
+  cache.set(route, { data, expiresAt: Date.now() + COMMAND_INDEX_TTL });
   return data;
 }
 
@@ -140,7 +143,7 @@ function resolveOptions(definitions, args) {
   }
   const options = [];
   for (const [index, definition] of definitions.entries()) {
-    const value = named ? named[definition.name] : args[index];
+    const value = named ? (Object.hasOwn(named, definition.name) ? named[definition.name] : undefined) : args[index];
     if (value === undefined || value === null) {
       if (definition.required) throw optionError(definition.name, 'is required');
       continue;
@@ -200,6 +203,9 @@ function buildCommandData(command, path, args) {
  * @private
  */
 function sendInteraction(client, body, { message = null } = {}) {
+  if (client._destroyed) {
+    return Promise.reject(new DiscordjsError(ErrorCodes.InteractionFailed, 'client_destroyed'));
+  }
   const nonce = DiscordSnowflake.generate().toString();
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -238,18 +244,25 @@ function sendInteraction(client, body, { message = null } = {}) {
       placeholder = reply;
       wait(DEFERRED_TIMEOUT, () => finish(null, placeholder));
     };
+    const patchEdit = (base, data, channel) => {
+      const existing = channel?.messages.cache.get(data.id);
+      if (existing) return channel.messages._add(data, false);
+      const updated = base._clone();
+      updated._patch(data);
+      return updated;
+    };
     // The messageUpdate event only fires for cached messages, so edits are read from the packet.
     const onEdit = data => {
-      if (placeholder?.id === data.id) {
-        if ('flags' in data && !(data.flags & MessageFlags.Loading)) {
-          const updated = placeholder.channel?.messages._add(data, false) ?? placeholder;
-          finish(null, updated);
+      if (placeholder) {
+        if (placeholder.id === data.id && 'flags' in data && !(data.flags & MessageFlags.Loading)) {
+          finish(null, patchEdit(placeholder, data, placeholder.channel));
         }
         return;
       }
       if (message?.id !== data.id) return;
-      const updated = client.channels.cache.get(data.channel_id)?.messages._add(data, false);
-      if (!updated) return;
+      const channel = client.channels.cache.get(data.channel_id);
+      if (!channel) return;
+      const updated = patchEdit(message, data, channel);
       if (acknowledged) finish(null, updated);
       else edited = updated;
     };
@@ -330,7 +343,11 @@ async function sendSlash(channel, bot, command, args) {
     throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'command', 'non-empty string');
   }
   const [name, ...path] = command.trim().split(/\s+/);
+  const lifecycle = channel.client._lifecycleId;
   const found = await findApplication(channel.client, channel, botId);
+  if (channel.client._destroyed || channel.client._lifecycleId !== lifecycle) {
+    throw new DiscordjsError(ErrorCodes.InteractionFailed, 'client_destroyed');
+  }
   if (!found) throw new DiscordjsError(ErrorCodes.InteractionApplicationNotFound, botId);
   const slash = found.commands.find(
     candidate => candidate.type === ApplicationCommandType.ChatInput && candidate.name === name,
@@ -371,11 +388,16 @@ function findUsableComponent(message, component, types) {
 }
 
 async function sendComponent(message, data) {
+  const lifecycle = message.client._lifecycleId;
+  const applicationId = await applicationIdOf(message);
+  if (message.client._destroyed || message.client._lifecycleId !== lifecycle) {
+    throw new DiscordjsError(ErrorCodes.InteractionFailed, 'client_destroyed');
+  }
   return sendInteraction(
     message.client,
     {
       type: InteractionType.MessageComponent,
-      application_id: await applicationIdOf(message),
+      application_id: applicationId,
       guild_id: message.guildId ?? undefined,
       channel_id: message.channelId,
       message_id: message.id,

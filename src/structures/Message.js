@@ -1,7 +1,7 @@
 'use strict';
 
 const { Collection } = require('@discordjs/collection');
-const { messageLink } = require('@discordjs/formatters');
+const { messageLink } = require('@discordjs/builders');
 const { DiscordSnowflake } = require('@sapphire/snowflake');
 const {
   ChannelType,
@@ -458,7 +458,7 @@ class Message extends Base {
       this.poll ??= null;
     }
 
-    if (data.message_snapshots) {
+    if (data.message_snapshots && this.reference?.messageId) {
       /**
        * The message snapshots associated with the message reference
        * @type {Collection<Snowflake, Message>}

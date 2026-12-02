@@ -7,7 +7,8 @@ const BaseManager = require('./BaseManager');
 const { DEFAULT_VIEWER_CODECS, VideoCodecs } = require('../client/voice/media/Codecs');
 const { loadDavey } = require('../client/voice/media/Dave');
 const { MediaConnection } = require('../client/voice/media/MediaConnection');
-const { StreamBroadcast, StreamViewer } = require('../client/voice/media/StreamSessions');
+const { StreamBroadcast } = require('../client/voice/media/StreamBroadcast');
+const { StreamViewer } = require('../client/voice/media/StreamViewer');
 const { DiscordjsError, DiscordjsTypeError, ErrorCodes } = require('../errors');
 const { GoLiveStream } = require('../structures/GoLiveStream');
 const { VoiceBasedChannelTypes } = require('../util/Constants');
@@ -56,6 +57,8 @@ class StreamManager extends BaseManager {
      * @private
      */
     this._sessions = new Map();
+
+    client.on(Events.ShardDisconnect, () => this._clear('shard_disconnected'));
   }
 
   /**
@@ -158,27 +161,30 @@ class StreamManager extends BaseManager {
       channelId: target.channel.id,
       ownerId: this.client.user.id,
     });
-    const { created, server } = await this._request(target.guild, key, {
-      op: StreamOpcodes.Create,
-      d: {
-        type: target.type,
-        guild_id: target.guild?.id ?? null,
-        channel_id: target.channel.id,
-        preferred_region: preferredRegion,
+    const session = await this._request(
+      target.guild,
+      key,
+      {
+        op: StreamOpcodes.Create,
+        d: {
+          type: target.type,
+          guild_id: target.guild?.id ?? null,
+          channel_id: target.channel.id,
+          preferred_region: preferredRegion,
+        },
       },
-    });
-    return this._open(
-      new StreamBroadcast(this, {
-        key,
-        guild: target.guild,
-        channelId: target.channel.id,
-        rtcServerId: created.rtc_server_id,
-        sessionId: target.sessionId,
-        davey,
-        video: { width, height, fps, maxBitrate, codec, layers: lower },
-      }),
-      server,
+      created =>
+        new StreamBroadcast(this, {
+          key,
+          guild: target.guild,
+          channelId: target.channel.id,
+          rtcServerId: created.rtc_server_id,
+          sessionId: target.sessionId,
+          davey,
+          video: { width, height, fps, maxBitrate, codec, layers: lower },
+        }),
     );
+    return this._open(session);
   }
 
   /**
@@ -217,23 +223,26 @@ class StreamManager extends BaseManager {
     if (parts.ownerId === this.client.user.id) throw new DiscordjsError(ErrorCodes.StreamWatchOwn);
     const target = this._voiceConnection(parts.channelId);
     const davey = this._loadDavey();
-    const { created, server } = await this._request(target.guild, key, {
-      op: StreamOpcodes.Watch,
-      d: { stream_key: key },
-    });
-    return this._open(
-      new StreamViewer(this, {
-        key,
-        guild: target.guild,
-        channelId: target.channel.id,
-        rtcServerId: created.rtc_server_id,
-        sessionId: target.sessionId,
-        davey,
-        codecs: [...new Set(codecs)],
-        quality,
-      }),
-      server,
+    const session = await this._request(
+      target.guild,
+      key,
+      {
+        op: StreamOpcodes.Watch,
+        d: { stream_key: key },
+      },
+      created =>
+        new StreamViewer(this, {
+          key,
+          guild: target.guild,
+          channelId: target.channel.id,
+          rtcServerId: created.rtc_server_id,
+          sessionId: target.sessionId,
+          davey,
+          codecs: [...new Set(codecs)],
+          quality,
+        }),
     );
+    return this._open(session);
   }
 
   /**
@@ -299,11 +308,12 @@ class StreamManager extends BaseManager {
     return new MediaConnection(options);
   }
 
-  async _open(session, server) {
-    this._sessions.set(session.key, session);
+  async _open(session) {
+    if (session.ended) throw new DiscordjsError(ErrorCodes.StreamEnded);
     session._opening = true;
     try {
-      return await session._connect(server);
+      const server = session.server;
+      return await (server?.endpoint ? session._connect(server) : session._waitForServer());
     } catch (error) {
       // Do not leave a stream (or a viewer) behind without media.
       session._close();
@@ -355,10 +365,11 @@ class StreamManager extends BaseManager {
    * @param {?Guild} guild The guild, or `null` for a call
    * @param {string} key The stream key
    * @param {Object} payload The op
-   * @returns {Promise<{ created: Object, server: Object }>}
+   * @param {Function} createSession Constructs the session once STREAM_CREATE and STREAM_SERVER_UPDATE have arrived
+   * @returns {Promise<StreamSession>}
    * @private
    */
-  _request(guild, key, payload) {
+  _request(guild, key, payload, createSession) {
     if (this._pending.has(key) || this._sessions.has(key)) {
       return Promise.reject(new DiscordjsError(ErrorCodes.StreamAlreadyOpen));
     }
@@ -366,7 +377,7 @@ class StreamManager extends BaseManager {
       return Promise.reject(new DiscordjsError(ErrorCodes.StreamConnectionFailed, 'no active gateway shard'));
     }
     return new Promise((resolve, reject) => {
-      const pending = { created: null, server: null, resolve, reject, timer: null };
+      const pending = { created: null, server: null, createSession, resolve, reject, timer: null };
       this._pending.set(key, pending);
       const sendRequest = () => {
         if (this._pending.get(key) !== pending) return;
@@ -396,8 +407,12 @@ class StreamManager extends BaseManager {
     const pending = this._pending.get(key);
     if (!pending?.created || !pending.server?.endpoint) return;
     timers.clearTimeout(pending.timer);
+    const session = pending.createSession(pending.created);
+    session.server = pending.server;
+    session._opening = true;
+    this._sessions.set(key, session);
     this._pending.delete(key);
-    pending.resolve({ created: pending.created, server: pending.server });
+    pending.resolve(session);
   }
 
   _onCreate(data) {

@@ -64,38 +64,36 @@ class RtpCrypto {
   constructor(secretKey) {
     this.key = Buffer.from(secretKey);
     this.counter = 0;
+    this._encNonce = Buffer.alloc(12);
+    this._decNonce = Buffer.alloc(12);
   }
 
   nextNonce() {
     this.counter = (this.counter + 1) >>> 0;
-    const nonce = Buffer.alloc(12);
-    nonce.writeUInt32BE(this.counter, 0);
-    return nonce;
+    this._encNonce.writeUInt32BE(this.counter, 0);
+    return this._encNonce;
   }
 
   seal(additionalData, plaintext) {
     const nonce = this.nextNonce();
     const cipher = crypto.createCipheriv('aes-256-gcm', this.key, nonce);
     cipher.setAAD(additionalData);
-    return Buffer.concat([
-      additionalData,
-      cipher.update(plaintext),
-      cipher.final(),
-      cipher.getAuthTag(),
-      nonce.subarray(0, NONCE_LENGTH),
-    ]);
+    const encrypted = cipher.update(plaintext);
+    cipher.final();
+    return Buffer.concat([additionalData, encrypted, cipher.getAuthTag(), nonce.subarray(0, NONCE_LENGTH)]);
   }
 
   open(packet, headerLength) {
     if (packet.length < headerLength + AUTH_TAG_LENGTH + NONCE_LENGTH) return null;
-    const nonce = Buffer.alloc(12);
-    packet.copy(nonce, 0, packet.length - NONCE_LENGTH);
+    packet.copy(this._decNonce, 0, packet.length - NONCE_LENGTH);
     const tagStart = packet.length - NONCE_LENGTH - AUTH_TAG_LENGTH;
-    const decipher = crypto.createDecipheriv('aes-256-gcm', this.key, nonce);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', this.key, this._decNonce);
     decipher.setAAD(packet.subarray(0, headerLength));
     decipher.setAuthTag(packet.subarray(tagStart, tagStart + AUTH_TAG_LENGTH));
     try {
-      return Buffer.concat([decipher.update(packet.subarray(headerLength, tagStart)), decipher.final()]);
+      const plain = decipher.update(packet.subarray(headerLength, tagStart));
+      decipher.final();
+      return plain;
     } catch {
       return null;
     }
@@ -128,10 +126,13 @@ class RtpCrypto {
     }
     let payload = this.open(packet, headerLength);
     if (!payload) return null;
+    if (extensionWords * 4 > payload.length) return null;
     payload = payload.subarray(extensionWords * 4);
-    if (header.padding && payload.length) {
+    if (header.padding) {
+      if (!payload.length) return null;
       const padding = payload[payload.length - 1];
-      if (padding <= payload.length) payload = payload.subarray(0, payload.length - padding);
+      if (padding === 0 || padding > payload.length) return null;
+      payload = payload.subarray(0, payload.length - padding);
     }
     return { header, payload };
   }
@@ -199,7 +200,7 @@ function parseRtcp(buffer) {
 /**
  * Reads the report blocks of a Sender Report (200) or Receiver Report (201).
  * @param {{ type: number, count: number, packet: Buffer }} rtcp The packet, from {@link parseRtcp}
- * @returns {Array<{ ssrc: number, fractionLost: number, cumulativeLost: number, jitter: number }>}
+ * @returns {Array<{ ssrc: number, fractionLost: number, jitter: number }>}
  * @private
  */
 function parseReportBlocks({ type, count, packet }) {
@@ -209,7 +210,6 @@ function parseReportBlocks({ type, count, packet }) {
     blocks.push({
       ssrc: packet.readUInt32BE(offset),
       fractionLost: packet[offset + 4] / 256,
-      cumulativeLost: packet.readUIntBE(offset + 5, 3),
       jitter: packet.readUInt32BE(offset + 12),
     });
   }
@@ -318,7 +318,6 @@ module.exports = {
   parseGenericNack,
   parseReportBlocks,
   parseRtcp,
-  parseRtpHeader,
   pictureLossIndication,
   rtpHeader,
   senderReport,

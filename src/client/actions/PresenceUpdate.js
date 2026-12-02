@@ -31,7 +31,7 @@ class PresenceUpdateAction extends Action {
       });
       this.client.emit(Events.GuildMemberAvailable, member);
     }
-    const newPresence = presences._add(Object.assign(data, { guild: guild ?? null }));
+    const newPresence = presences._add({ ...data, guild: guild ?? null });
     // Guildless presences get their own event, so presenceUpdate handlers ported from bots can keep using
     // `newPresence.guild` without a null check.
     const event = guild ? Events.PresenceUpdate : Events.UserPresenceUpdate;

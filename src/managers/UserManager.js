@@ -111,15 +111,20 @@ class UserManager extends CachedManager {
    * @private
    */
   dmChannel(userId) {
+    if (!this.client.user) return null;
+    const channelId = this.client.channels._dmChannels.get(userId);
+    if (!channelId) return null;
+    const channel = this.client.channels.cache.get(channelId);
     const expectedRecipientIds = [userId, this.client.user.id];
-    return (
-      this.client.channels.cache.find(
-        channel =>
-          channel.type === ChannelType.DM &&
-          channel.recipientId === userId &&
-          channel.recipientIds.every(id => expectedRecipientIds.includes(id)),
-      ) ?? null
-    );
+    if (
+      channel?.type === ChannelType.DM &&
+      channel.recipientId === userId &&
+      channel.recipientIds.every(id => expectedRecipientIds.includes(id))
+    ) {
+      return channel;
+    }
+    this.client.channels._dmChannels.delete(userId);
+    return null;
   }
 
   /**

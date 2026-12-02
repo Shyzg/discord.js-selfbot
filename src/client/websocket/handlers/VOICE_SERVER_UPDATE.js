@@ -5,7 +5,7 @@ const Events = require('../../../util/Events');
 module.exports = (client, { d: data }) => {
   client.emit(
     Events.Debug,
-    `[VOICE] received voice server: ${JSON.stringify({ ...data, token: '*'.repeat(data.token.length) })}`,
+    `[VOICE] received voice server: ${JSON.stringify({ ...data, token: data.token ? '*'.repeat(data.token.length) : data.token })}`,
   );
 
   client.voice.onVoiceServer(data);

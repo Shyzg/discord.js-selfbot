@@ -24,12 +24,30 @@ module.exports = (client, { d: data }, shard) => {
   // A READY (also after a re-identify) is the full relationship, session and settings state, so it replaces caches.
   client.relationships._setAll(data.relationships ?? []);
   client.user._setSessions(data.sessions ?? []);
-  client.user.settings._patch(data.user_settings_proto);
+  if (data.user_settings_proto !== undefined) {
+    try {
+      client.user.settings._patch(data.user_settings_proto);
+    } catch (error) {
+      client.emit(Events.Debug, `[READY] failed to decode user_settings_proto: ${error.message}`);
+    }
+  }
   // Calls that ended while disconnected must go; the ones still running come back as CALL_CREATE (AUTO_CALL_CONNECT).
   client.calls.clear();
   client.voice.callChannelId = null;
   // Streams belong to the old session: a new one never hears that they ended.
   client.streams._clear('session_replaced');
+
+  // Drop guilds the account left or was removed from while disconnected before re-subscribing.
+  const currentGuildIds = new Set(data.guilds.map(guild => guild.id));
+  for (const [id, guild] of [...client.guilds.cache]) {
+    if (currentGuildIds.has(id)) continue;
+    for (const channelId of guild.channels.cache.keys()) {
+      client.channels._remove(channelId);
+    }
+    client.voice.adapters.get(id)?.destroy();
+    client.voice.adapters.delete(id);
+    client.guilds.cache.delete(id);
+  }
 
   for (const [index, guild] of data.guilds.entries()) {
     guild.shardId = shard.id;

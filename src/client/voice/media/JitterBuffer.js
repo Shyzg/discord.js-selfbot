@@ -29,6 +29,7 @@ class JitterBuffer {
     this.maxNacks = maxNacks;
     this.capacity = capacity;
     this.packets = new Map();
+    this.markers = new Map();
     // The first sequence number of the next frame to hand out; unknown until a frame start arrives.
     this.nextSequence = null;
     this.highest = null;
@@ -37,6 +38,22 @@ class JitterBuffer {
     this.pendingLost = 0;
     this.consecutiveLate = 0;
     this.stats = { framesLost: 0, recovered: 0, late: 0 };
+  }
+
+  _addPacket(sequence, entry) {
+    this.packets.set(sequence, entry);
+    if (entry.marker) this.markers.set(entry.timestamp, (this.markers.get(entry.timestamp) ?? 0) + 1);
+  }
+
+  _deletePacket(sequence) {
+    const entry = this.packets.get(sequence);
+    if (!entry) return;
+    this.packets.delete(sequence);
+    if (entry.marker) {
+      const count = this.markers.get(entry.timestamp) - 1;
+      if (count <= 0) this.markers.delete(entry.timestamp);
+      else this.markers.set(entry.timestamp, count);
+    }
   }
 
   /**
@@ -57,11 +74,14 @@ class JitterBuffer {
     } else {
       this.consecutiveLate = 0;
     }
-    if (this.highest !== null && sequenceDiff(sequence, this.highest) > this.capacity) {
+    if (
+      (this.highest !== null && Math.abs(sequenceDiff(sequence, this.highest)) > this.capacity) ||
+      (this.nextSequence !== null && sequenceDiff(sequence, this.nextSequence) > this.capacity)
+    ) {
       this.reset();
     }
     if (this.packets.has(sequence)) return;
-    this.packets.set(sequence, { payload, timestamp: header.timestamp, marker: header.marker, arrival: now });
+    this._addPacket(sequence, { payload, timestamp: header.timestamp, marker: header.marker, arrival: now });
     if (this.nacks.delete(sequence) && repaired) this.stats.recovered++;
     if (this.nextSequence === null && this.startsFrame(sequence)) {
       this.nextSequence = sequence;
@@ -71,8 +91,12 @@ class JitterBuffer {
       this.highest = sequence;
     } else if (sequenceDiff(sequence, this.highest) > 0) {
       if (this.nextSequence !== null && this.maxNacks > 0) {
-        for (let missing = next(this.highest); missing !== sequence; missing = next(missing)) {
-          if (!this.packets.has(missing)) this.nacks.set(missing, { last: 0, count: 0 });
+        for (
+          let missing = next(this.highest);
+          missing !== sequence && this.nacks.size < this.capacity;
+          missing = next(missing)
+        ) {
+          if (!this.packets.has(missing)) this.nacks.set(missing, { last: -Infinity, count: 0 });
         }
       }
       this.highest = sequence;
@@ -82,6 +106,7 @@ class JitterBuffer {
 
   reset() {
     this.packets.clear();
+    this.markers.clear();
     this.nacks.clear();
     this.nextSequence = null;
     this.highest = null;
@@ -92,11 +117,12 @@ class JitterBuffer {
 
   dropBefore(sequence) {
     for (const stored of this.packets.keys()) {
-      if (sequenceDiff(stored, sequence) < 0) this.packets.delete(stored);
+      if (sequenceDiff(stored, sequence) < 0) this._deletePacket(stored);
     }
     for (const missing of this.nacks.keys()) {
       if (sequenceDiff(missing, sequence) < 0) this.nacks.delete(missing);
     }
+    if (this.highest !== null && sequenceDiff(this.highest, sequence) < 0) this.highest = sequence;
   }
 
   /**
@@ -145,7 +171,7 @@ class JitterBuffer {
 
   collect(start) {
     const first = this.packets.get(start);
-    if (!first) return null;
+    if (!first || !this.markers.has(first.timestamp)) return null;
     const payloads = [];
     for (let sequence = start, count = 0; count < this.capacity; sequence = next(sequence), count++) {
       const packet = this.packets.get(sequence);
@@ -158,8 +184,13 @@ class JitterBuffer {
 
   // The earliest received packet after the waiting frame that starts another frame.
   nextFrameStart() {
+    if (this.highest === null || sequenceDiff(this.highest, this.nextSequence) <= 0) return null;
     const waiting = this.packets.get(this.nextSequence)?.timestamp;
-    for (let sequence = next(this.nextSequence); sequenceDiff(sequence, this.highest) <= 0; sequence = next(sequence)) {
+    for (
+      let sequence = next(this.nextSequence), steps = 0;
+      steps < this.capacity && sequenceDiff(sequence, this.highest) <= 0;
+      sequence = next(sequence), steps++
+    ) {
       const packet = this.packets.get(sequence);
       if (packet && packet.timestamp !== waiting && this.startsFrame(sequence)) return sequence;
     }
@@ -168,7 +199,7 @@ class JitterBuffer {
 
   release(from, to) {
     for (let sequence = from; ; sequence = next(sequence)) {
-      this.packets.delete(sequence);
+      this._deletePacket(sequence);
       this.nacks.delete(sequence);
       if (sequence === to) break;
     }
@@ -192,7 +223,7 @@ class JitterBuffer {
   // Too many packets held: drop the oldest, and if the waited-for frame went with them, start over at a frame start.
   trim() {
     const sequences = [...this.packets.keys()].sort((a, b) => sequenceDiff(a, b));
-    for (const sequence of sequences.slice(0, sequences.length - this.capacity)) this.packets.delete(sequence);
+    for (const sequence of sequences.slice(0, sequences.length - this.capacity)) this._deletePacket(sequence);
     if (this.nextSequence === null || this.packets.has(this.nextSequence)) return;
     this.pendingLost++;
     this.nextSequence =

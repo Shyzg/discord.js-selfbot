@@ -95,7 +95,10 @@ class WebSocketManager extends EventEmitter {
      * @name WebSocketManager#packetQueue
      */
     Object.defineProperty(this, 'packetQueue', { value: [] });
+    Object.defineProperty(this, '_packetQueueIndex', { value: 0, writable: true });
     Object.defineProperty(this, '_drainingPacketQueue', { value: false, writable: true });
+    Object.defineProperty(this, '_destroying', { value: null, writable: true });
+    Object.defineProperty(this, '_cancelConnect', { value: null, writable: true });
 
     /**
      * The current status of this WebSocketManager
@@ -146,6 +149,11 @@ class WebSocketManager extends EventEmitter {
    * @private
    */
   async connect() {
+    if (this._destroying) await this._destroying;
+    if (this._cancelConnect) {
+      this._cancelConnect(new Error('Superseded by a new WebSocket connection attempt.'));
+      this._cancelConnect = null;
+    }
     const invalidToken = new DiscordjsError(ErrorCodes.TokenInvalid);
     const { ws } = this.client.options;
     if (this._ws) {
@@ -155,73 +163,74 @@ class WebSocketManager extends EventEmitter {
     }
     // A previous destroy() must not leave this new session marked as destroyed
     this.destroyed = false;
-    if (!ws.presence) {
-      ws.presence = Object.keys(this.client.options.presence).length
-        ? this.client.presence._parse(this.client.options.presence)
-        : { activities: [], status: 'unknown', since: 0, afk: false };
-    }
-    if (!this._ws) {
-      const wsOptions = {
-        // User accounts send no intents (undefined is dropped from the IDENTIFY by JSON.stringify).
-        intents: undefined,
-        rest: this.client.rest,
-        largeThreshold: ws.large_threshold,
-        version: ws.version,
-        // A user account has one gateway session; a second "shard" would be a duplicate session getting every event.
-        shardIds: [0],
-        shardCount: 1,
-        initialPresence: ws.presence,
-        retrieveSessionInfo: shardId => this.shards.get(shardId).sessionInfo,
-        updateSessionInfo: (shardId, sessionInfo) => {
-          this.shards.get(shardId).sessionInfo = sessionInfo;
-        },
-        // A user READY lists every guild, channel and role (often megabytes), and the web client always compresses:
-        // fall back to node:zlib when the optional native zlib-sync is not installed.
-        compression: zlib ? CompressionMethod.ZlibSync : CompressionMethod.ZlibNative,
-      };
-      // Spoof the web-client IDENTIFY (properties here, capabilities/client_state via the shard-send patch).
-      wsOptions.identifyProperties = this.client._userProperties.superProperties;
-      patchUserIdentify();
-      registerUserClient(wsOptions.identifyProperties, this.client);
-      this._ws = new WSWebSocketManager(wsOptions);
-      // setToken keeps the token in a private field instead of the inspectable options object
-      this._ws.setToken(this.client.token);
-      // Every gateway lookup in @discordjs/ws (connect, shard URL, identify throttle) goes through this method.
-      this._ws.fetchGatewayInformation = async () => GATEWAY_INFORMATION;
-      this.attachEvents();
-    }
+    const presence = this.client._resolveIdentifyPresence();
+    const wsOptions = {
+      // User accounts send no intents (undefined is dropped from the IDENTIFY by JSON.stringify).
+      intents: undefined,
+      rest: this.client.rest,
+      largeThreshold: ws.large_threshold,
+      version: ws.version,
+      // A user account has one gateway session; a second "shard" would be a duplicate session getting every event.
+      shardIds: [0],
+      shardCount: 1,
+      initialPresence: presence,
+      retrieveSessionInfo: shardId => this.shards.get(shardId).sessionInfo,
+      updateSessionInfo: (shardId, sessionInfo) => {
+        this.shards.get(shardId).sessionInfo = sessionInfo;
+      },
+      // A user READY lists every guild, channel and role (often megabytes), and the web client always compresses:
+      // fall back to node:zlib when the optional native zlib-sync is not installed.
+      compression: zlib ? CompressionMethod.ZlibSync : CompressionMethod.ZlibNative,
+    };
+    // Spoof the web-client IDENTIFY (properties here, capabilities/client_state via the shard-send patch).
+    wsOptions.identifyProperties = this.client._userProperties.superProperties;
+    patchUserIdentify();
+    registerUserClient(wsOptions.identifyProperties, this.client);
+    const internalWs = new WSWebSocketManager(wsOptions);
+    this._ws = internalWs;
+    // setToken keeps the token in a private field instead of the inspectable options object
+    internalWs.setToken(this.client.token);
+    // Every gateway lookup in @discordjs/ws (connect, shard URL, identify throttle) goes through this method.
+    internalWs.fetchGatewayInformation = async () => GATEWAY_INFORMATION;
+    this.attachEvents();
 
     this.gateway = `${GATEWAY_INFORMATION.url}/`;
+    this.totalShards = 1;
+    let shard = this.shards.get(0);
+    if (!shard) {
+      shard = new WebSocketShard(this, 0);
+      this.shards.set(0, shard);
 
-    this.client.options.shardCount = await this._ws.getShardCount();
-    this.client.options.shards = await this._ws.getShardIds();
-    this.totalShards = this.client.options.shards.length;
-    for (const id of this.client.options.shards) {
-      if (!this.shards.has(id)) {
-        const shard = new WebSocketShard(this, id);
-        this.shards.set(id, shard);
+      shard.on(WebSocketShardEvents.AllReady, unavailableGuilds => {
+        /**
+         * Emitted when a shard turns ready.
+         * @event Client#shardReady
+         * @param {number} id The shard id that turned ready
+         * @param {?Set<Snowflake>} unavailableGuilds Set of unavailable guild ids, if any
+         */
+        this.client.emit(Events.ShardReady, shard.id, unavailableGuilds);
 
-        shard.on(WebSocketShardEvents.AllReady, unavailableGuilds => {
-          /**
-           * Emitted when a shard turns ready.
-           * @event Client#shardReady
-           * @param {number} id The shard id that turned ready
-           * @param {?Set<Snowflake>} unavailableGuilds Set of unavailable guild ids, if any
-           */
-          this.client.emit(Events.ShardReady, shard.id, unavailableGuilds);
-
-          this.checkShardsReady();
-        });
-        shard.status = Status.Connecting;
-      } else {
-        this.shards.get(id).status = Status.Connecting;
-      }
+        this.checkShardsReady();
+      });
     }
+    shard.status = Status.Connecting;
 
-    await this._ws.connect().catch(error => {
-      // With no /gateway/bot request to reject it early, a bad token surfaces as the gateway closing with 4004.
-      throw error.message === 'Authentication failed' ? invalidToken : error;
+    let cancelConnect;
+    const aborted = new Promise((_, reject) => {
+      cancelConnect = reject;
     });
+    this._cancelConnect = cancelConnect;
+    try {
+      const connecting = internalWs.connect().catch(error => {
+        // With no /gateway/bot request to reject it early, a bad token surfaces as the gateway closing with 4004.
+        throw error.message === 'Authentication failed' ? invalidToken : error;
+      });
+      // Silence late rejection from internalWs.connect() if destroy() cancelled the wait first.
+      connecting.catch(() => {});
+      await Promise.race([connecting, aborted]);
+    } finally {
+      if (this._cancelConnect === cancelConnect) this._cancelConnect = null;
+    }
   }
 
   /**
@@ -265,6 +274,7 @@ class WebSocketManager extends EventEmitter {
       if (UNRECOVERABLE_CLOSE_CODES.includes(code)) {
         shard.status = Status.Disconnected;
         this.status = Status.Disconnected;
+        this.client.calls.clear();
         /**
          * Emitted when a shard's WebSocket disconnects and will no longer reconnect.
          * @event Client#shardDisconnect
@@ -355,28 +365,43 @@ class WebSocketManager extends EventEmitter {
    * @private
    */
   async destroy() {
-    if (this.destroyed) return;
+    if (this._destroying) return this._destroying;
+    if (this.destroyed && !this._ws && !this._cancelConnect) return undefined;
     // TODO: Make a util for getting a stack
     this.debug([Object.assign(new Error(), { name: 'Manager was destroyed:' }).stack]);
     this.destroyed = true;
+    const cancel = this._cancelConnect;
+    this._cancelConnect = null;
+    cancel?.(new Error('WebSocketManager was destroyed while connecting.'));
     const ws = this._ws;
     this._ws = null;
     ws?.removeAllListeners();
-    await ws?.destroy({ code: CloseCodes.Normal, reason: 'Manager was destroyed' });
-    // Release the gateway manager, token, and stale session state so a later login() starts cleanly
-    this.status = Status.Idle;
-    this.packetQueue.length = 0;
-    this._drainingPacketQueue = false;
-    for (const shard of this.shards.values()) {
-      if (shard.readyTimeout) {
-        clearTimeout(shard.readyTimeout);
-        shard.readyTimeout = null;
+    const cleanup = (async () => {
+      try {
+        await ws?.destroy({ code: CloseCodes.Normal, reason: 'Manager was destroyed' });
+      } finally {
+        // Release the gateway manager, token, and stale session state so a later login() starts cleanly
+        this.status = Status.Idle;
+        this.packetQueue.length = 0;
+        this._packetQueueIndex = 0;
+        this._drainingPacketQueue = false;
+        for (const shard of this.shards.values()) {
+          if (shard.readyTimeout) {
+            clearTimeout(shard.readyTimeout);
+            shard.readyTimeout = null;
+          }
+          shard.sessionInfo = null;
+          shard.expectedGuilds = null;
+          shard.closeSequence = 0;
+          shard.ping = -1;
+          shard.lastPingTimestamp = -1;
+          shard.status = Status.Disconnected;
+        }
+        if (this._destroying === cleanup) this._destroying = null;
       }
-      shard.sessionInfo = null;
-      shard.expectedGuilds = null;
-      shard.closeSequence = 0;
-      shard.status = Status.Disconnected;
-    }
+    })();
+    this._destroying = cleanup;
+    return cleanup;
   }
 
   /**
@@ -398,11 +423,12 @@ class WebSocketManager extends EventEmitter {
       return true;
     }
 
-    if (this.packetQueue.length || this._drainingPacketQueue) {
+    const hasQueued = this._packetQueueIndex < this.packetQueue.length;
+    if (hasQueued || this._drainingPacketQueue) {
       if (packet) {
         this.packetQueue.push({ packet, shard });
       }
-      if (!this._drainingPacketQueue && this.packetQueue.length) {
+      if (!this._drainingPacketQueue && this._packetQueueIndex < this.packetQueue.length) {
         this._drainingPacketQueue = true;
         setImmediate(() => this._drainPacketQueue());
       }
@@ -417,22 +443,41 @@ class WebSocketManager extends EventEmitter {
   }
 
   /**
-   * Drains queued gateway packets in FIFO order once the manager is ready.
+   * Drains queued gateway packets in FIFO order in bounded batches once the manager is ready.
    * @private
    */
   _drainPacketQueue() {
-    if (this.destroyed || this.status !== Status.Ready || !this.packetQueue.length) {
+    if (this.destroyed || this.status !== Status.Ready || this._packetQueueIndex >= this.packetQueue.length) {
+      if (this._packetQueueIndex >= this.packetQueue.length) {
+        this.packetQueue.length = 0;
+        this._packetQueueIndex = 0;
+      }
       this._drainingPacketQueue = false;
       return;
     }
 
-    const item = this.packetQueue.shift();
+    const deadline = Date.now() + 8;
+    let processed = 0;
     try {
-      if (PacketHandlers[item.packet.t]) {
-        PacketHandlers[item.packet.t](this.client, item.packet, item.shard);
+      while (
+        this._packetQueueIndex < this.packetQueue.length &&
+        !this.destroyed &&
+        this.status === Status.Ready &&
+        processed < 64
+      ) {
+        const item = this.packetQueue[this._packetQueueIndex++];
+        processed++;
+        if (PacketHandlers[item.packet.t]) {
+          PacketHandlers[item.packet.t](this.client, item.packet, item.shard);
+        }
+        if (Date.now() >= deadline) break;
       }
     } finally {
-      if (this.packetQueue.length && !this.destroyed && this.status === Status.Ready) {
+      if (this._packetQueueIndex >= this.packetQueue.length) {
+        this.packetQueue.length = 0;
+        this._packetQueueIndex = 0;
+        this._drainingPacketQueue = false;
+      } else if (!this.destroyed && this.status === Status.Ready) {
         setImmediate(() => this._drainPacketQueue());
       } else {
         this._drainingPacketQueue = false;

@@ -10,26 +10,6 @@ const MessagePayload = require('../MessagePayload');
  * @interface
  */
 class TextBasedChannel {
-  constructor() {
-    /**
-     * A manager of the messages sent to this channel
-     * @type {GuildMessageManager}
-     */
-    this.messages = new GuildMessageManager(this);
-
-    /**
-     * The channel's last message id, if one was sent
-     * @type {?Snowflake}
-     */
-    this.lastMessageId = null;
-
-    /**
-     * The timestamp when the last pinned message was pinned, if there was one
-     * @type {?number}
-     */
-    this.lastPinTimestamp = null;
-  }
-
   /**
    * The Message object of the last message in the channel, if one was sent
    * @type {?Message}
@@ -376,6 +356,3 @@ class TextBasedChannel {
 }
 
 module.exports = TextBasedChannel;
-
-// Fixes Circular
-const GuildMessageManager = require('../../managers/GuildMessageManager');
