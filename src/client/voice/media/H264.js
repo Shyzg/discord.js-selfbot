@@ -3,6 +3,7 @@
 const { Buffer } = require('node:buffer');
 
 const START_CODE = Buffer.from([0, 0, 0, 1]);
+const START_CODE_3 = Buffer.from([0, 0, 1]);
 const NalType = { NonIdr: 1, Idr: 5, Sei: 6, Sps: 7, Pps: 8, Aud: 9, Filler: 12, StapA: 24, FuA: 28 };
 // RTP payloads above this size are split into FU-A fragments, which keeps each datagram (RTP header, encryption tag
 // and nonce included) well under a typical 1200-byte path MTU.
@@ -30,15 +31,35 @@ function toAnnexB(units) {
  */
 function splitAnnexB(frame) {
   const units = [];
-  let start = -1;
-  for (let index = 0; index + 3 < frame.length; index++) {
-    if (frame[index] !== 0 || frame[index + 1] !== 0 || frame[index + 2] !== 0 || frame[index + 3] !== 1) continue;
-    if (start >= 0) units.push(frame.subarray(start, index));
-    start = index + 4;
-    index += 3;
+  let index = frame.indexOf(START_CODE);
+  while (index !== -1) {
+    const start = index + 4;
+    const next = frame.indexOf(START_CODE, start);
+    const end = next === -1 ? frame.length : next;
+    if (end > start) units.push(frame.subarray(start, end));
+    index = next;
   }
-  if (start >= 0 && start < frame.length) units.push(frame.subarray(start));
-  return units.filter(unit => unit.length);
+  return units;
+}
+
+/**
+ * Checks whether any NAL unit in a 4-byte-start-code Annex-B frame matches `predicate` on its first header byte,
+ * without allocating unit slices.
+ * @param {Buffer} frame The frame
+ * @param {Function} predicate Receives the first byte of each non-empty NAL unit
+ * @returns {boolean}
+ * @private
+ */
+function hasNalType(frame, predicate) {
+  let index = frame.indexOf(START_CODE);
+  while (index !== -1) {
+    const start = index + 4;
+    const next = frame.indexOf(START_CODE, start);
+    const end = next === -1 ? frame.length : next;
+    if (end > start && predicate(frame[start])) return true;
+    index = next;
+  }
+  return false;
 }
 
 /**
@@ -116,17 +137,19 @@ class AccessUnitReader {
    * @returns {Array<{ units: Buffer[], keyframe: boolean }>} The frames these bytes completed
    */
   push(chunk) {
-    this.data = this.data.length ? Buffer.concat([this.data, chunk]) : Buffer.from(chunk);
+    const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    this.data = this.data.length ? Buffer.concat([this.data, incoming]) : incoming;
     const frames = [];
     let index = this.scanFrom;
     while (index + 2 < this.data.length) {
-      if (this.data[index] === 0 && this.data[index + 1] === 0 && this.data[index + 2] === 1) {
-        if (this.nalStart >= 0) this.addUnit(trimTrailingZeros(this.data.subarray(this.nalStart, index)), frames);
-        this.nalStart = index + 3;
-        index += 3;
-      } else {
-        index++;
+      const found = this.data.indexOf(START_CODE_3, index);
+      if (found === -1) {
+        index = Math.max(index, this.data.length - 2);
+        break;
       }
+      if (this.nalStart >= 0) this.addUnit(trimTrailingZeros(this.data.subarray(this.nalStart, found)), frames);
+      this.nalStart = found + 3;
+      index = found + 3;
     }
     // Keep only the unit still being read (or, before the first start code, the bytes that could begin one).
     const keepFrom = this.nalStart >= 0 ? this.nalStart : Math.max(0, this.data.length - 2);
@@ -281,6 +304,7 @@ module.exports = {
   MAX_PAYLOAD,
   NalType,
   depacketize,
+  hasNalType,
   isFrameStart,
   nalType,
   packetize,

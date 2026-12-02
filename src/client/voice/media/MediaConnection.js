@@ -86,6 +86,7 @@ class MediaConnection extends EventEmitter {
     this.audioSsrc = 0;
     this.crypto = null;
     this.dave = null;
+    this.pendingExternalSender = null;
     this.description = null;
     this.connectedClients = new Set();
     this.closed = false;
@@ -169,19 +170,38 @@ class MediaConnection extends EventEmitter {
       } catch {
         return;
       }
+      if (!packet || typeof packet !== 'object') return;
       if (typeof packet.seq === 'number') this.sequenceAck = packet.seq;
-      this.onPacket(packet);
+      try {
+        this.onPacket(packet);
+      } catch (error) {
+        this.fail(error);
+      }
       return;
     }
     const buffer = Buffer.from(data);
     if (buffer.length < 3) return;
     this.sequenceAck = buffer.readUInt16BE(0);
-    this.onBinary(buffer.readUInt8(2), buffer.subarray(3));
+    try {
+      this.onBinary(buffer.readUInt8(2), buffer.subarray(3));
+    } catch (error) {
+      this.fail(error);
+    }
   }
 
   onPacket({ op, d: data }) {
     switch (op) {
       case VoiceOpcodes.Hello:
+        if (
+          !data ||
+          typeof data !== 'object' ||
+          typeof data.heartbeat_interval !== 'number' ||
+          !Number.isFinite(data.heartbeat_interval) ||
+          data.heartbeat_interval <= 0
+        ) {
+          this.fail(new Error('The RTC server sent an invalid Hello payload.'));
+          return;
+        }
         timers.clearInterval(this.heartbeat);
         this.missedHeartbeats = 0;
         this.heartbeat = timers
@@ -205,31 +225,39 @@ class MediaConnection extends EventEmitter {
         this.onSessionDescription(data);
         break;
       case VoiceOpcodes.ClientsConnect:
+        if (!data || typeof data !== 'object') break;
         for (const id of data.user_ids ?? []) this.connectedClients.add(id);
         break;
       case VoiceOpcodes.ClientDisconnect:
+        if (!data || typeof data !== 'object') break;
         this.connectedClients.delete(data.user_id);
         this.onClientDisconnect(data.user_id);
         break;
       case VoiceOpcodes.Speaking:
+        if (!data || typeof data !== 'object') break;
         this.onSpeaking(data);
         break;
       case VoiceOpcodes.Video:
+        if (!data || typeof data !== 'object') break;
         this.onVideo(data);
         break;
       case VoiceOpcodes.MediaSinkWants:
+        if (!data || typeof data !== 'object') break;
         this.onMediaSinkWants(data);
         break;
       case VoiceOpcodes.DavePrepareTransition:
+        if (!data || typeof data !== 'object') break;
         if (this.dave?.prepareTransition(data)) {
           this.send(VoiceOpcodes.DaveTransitionReady, { transition_id: data.transition_id });
         }
         if (data.transition_id === 0) this.markTransitioned(0);
         break;
       case VoiceOpcodes.DaveExecuteTransition:
+        if (!data || typeof data !== 'object') break;
         if (this.dave?.executeTransition(data.transition_id)) this.markTransitioned(data.transition_id);
         break;
       case VoiceOpcodes.DavePrepareEpoch:
+        if (!data || typeof data !== 'object') break;
         this.dave?.prepareEpoch(data);
         break;
       default:
@@ -242,7 +270,10 @@ class MediaConnection extends EventEmitter {
   }
 
   onBinary(op, payload) {
-    if (!this.dave) return;
+    if (!this.dave) {
+      if (op === VoiceOpcodes.DaveMlsExternalSender) this.pendingExternalSender = payload;
+      return;
+    }
     switch (op) {
       case VoiceOpcodes.DaveMlsExternalSender:
         this.dave.setExternalSender(payload);
@@ -265,16 +296,26 @@ class MediaConnection extends EventEmitter {
     }
   }
 
-  onReady({ ssrc, ip, port, modes, streams }) {
+  onReady(data) {
+    if (this.udp) return;
+    if (!data || typeof data !== 'object') {
+      this.fail(new Error('The RTC server sent an invalid Ready payload.'));
+      return;
+    }
+    const { ssrc, ip, port, modes, streams } = data;
     if (!modes?.includes(ENCRYPTION_MODE)) {
       this.fail(new Error(`The RTC server offers no supported encryption mode (needs ${ENCRYPTION_MODE}).`));
+      return;
+    }
+    if (typeof ip !== 'string' || !ip || !Number.isInteger(port) || port <= 0 || port > 0xffff) {
+      this.fail(new Error('The RTC server sent an invalid UDP endpoint.'));
       return;
     }
     this.audioSsrc = ssrc;
     this.assignLayers(streams ?? []);
     this.remote = { ip, port };
     const udp = dgram.createSocket('udp4');
-    udp.on('message', message => this.onUdp(message));
+    udp.on('message', (message, rinfo) => this.onUdp(message, rinfo));
     udp.on('error', error => {
       if (this.listenerCount('error')) this.emit('error', error);
     });
@@ -304,18 +345,23 @@ class MediaConnection extends EventEmitter {
           reject(new Error('The RTC server did not answer IP discovery.'));
         }, DISCOVERY_TIMEOUT)
         .unref();
-      this.pendingDiscovery = { resolve, reject, timer };
+      this.pendingDiscovery = { resolve, reject, timer, ssrc: ssrc >>> 0 };
       const request = Buffer.alloc(74);
       request.writeUInt16BE(1, 0);
       request.writeUInt16BE(70, 2);
-      request.writeUInt32BE(ssrc, 4);
+      request.writeUInt32BE(ssrc >>> 0, 4);
       this.sendUdp(request);
     });
   }
 
   onSessionDescription(data) {
     if (this.ready) return;
-    this.crypto = new RtpCrypto(data.secret_key);
+    const key = data?.secret_key;
+    if ((!Array.isArray(key) && !(key instanceof Uint8Array)) || key.length !== 32) {
+      this.fail(new Error('The RTC server sent an invalid session secret key.'));
+      return;
+    }
+    this.crypto = new RtpCrypto(key);
     this.description = {
       videoCodec: data.video_codec ?? null,
       audioCodec: data.audio_codec ?? null,
@@ -336,20 +382,28 @@ class MediaConnection extends EventEmitter {
       if (this.listenerCount('error')) this.emit('error', error);
     });
     this.dave = dave;
+    if (this.pendingExternalSender) {
+      dave.setExternalSender(this.pendingExternalSender);
+      this.pendingExternalSender = null;
+    }
     if (this.description.daveProtocolVersion > 0) dave.reinit();
     this.onReadySession();
     this.ready = true;
     this.emit('ready', this.description);
   }
 
-  onUdp(message) {
+  onUdp(message, rinfo = null) {
     if (this.closed) return;
     if (this.pendingDiscovery && message.length >= 74 && message.readUInt16BE(0) === 2) {
+      if (rinfo && this.remote && (rinfo.address !== this.remote.ip || rinfo.port !== this.remote.port)) return;
+      if (message.readUInt32BE(4) !== this.pendingDiscovery.ssrc) return;
       const { resolve, reject, timer } = this.pendingDiscovery;
       this.pendingDiscovery = null;
       timers.clearTimeout(timer);
-      const ip = message.subarray(8, message.indexOf(0, 8)).toString('utf8');
-      if (isIPv4(ip)) resolve({ ip, port: message.readUInt16BE(message.length - 2) });
+      const nul = message.indexOf(0, 8);
+      const ipEnd = nul >= 8 && nul <= 72 ? nul : 72;
+      const ip = message.subarray(8, ipEnd).toString('utf8');
+      if (isIPv4(ip)) resolve({ ip, port: message.readUInt16BE(72) });
       else reject(new Error('The RTC server sent a malformed IP discovery answer.'));
       return;
     }

@@ -5,8 +5,9 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { ChannelType } = require('discord-api-types/v10');
 const { Client, Events, ReactionEmoji } = require('../src');
-const reactionAddHandler = require('../src/client/websocket/handlers/MESSAGE_REACTION_ADD');
-const reactionRemoveHandler = require('../src/client/websocket/handlers/MESSAGE_REACTION_REMOVE');
+const handlers = require('../src/client/websocket/handlers');
+const reactionAddHandler = handlers.MESSAGE_REACTION_ADD;
+const reactionRemoveHandler = handlers.MESSAGE_REACTION_REMOVE;
 
 test('reaction.emoji on a custom emoji returns a ReactionEmoji instead of throwing', () => {
   const client = new Client();

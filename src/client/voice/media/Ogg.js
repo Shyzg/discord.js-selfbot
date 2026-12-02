@@ -78,7 +78,8 @@ class OggOpusReader {
    * 48 kHz sample it starts at and its length in samples
    */
   push(chunk) {
-    this.data = this.data.length ? Buffer.concat([this.data, chunk]) : Buffer.from(chunk);
+    const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    this.data = this.data.length ? Buffer.concat([this.data, incoming]) : incoming;
     const packets = [];
     while (this.data.length >= 4) {
       if (!this.data.subarray(0, 4).equals(CAPTURE)) throw new DiscordjsError(ErrorCodes.StreamInputInvalid, INVALID);

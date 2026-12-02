@@ -34,7 +34,7 @@ const VideoCodecs = {
     packetize: (wire, frame, state) => H264.packetize(splitUnits(wire, frame, state)),
     depacketize: H264.depacketize,
     isFrameStart: H264.isFrameStart,
-    isKeyframe: frame => H264.splitAnnexB(frame).some(unit => H264.nalType(unit) === H264.NalType.Idr),
+    isKeyframe: frame => H264.hasNalType(frame, byte => (byte & 0x1f) === H264.NalType.Idr),
     output: identity,
   },
   H265: {
@@ -46,7 +46,11 @@ const VideoCodecs = {
     packetize: (wire, frame, state) => H265.packetize(splitUnits(wire, frame, state)),
     depacketize: H265.depacketize,
     isFrameStart: H265.isFrameStart,
-    isKeyframe: frame => H264.splitAnnexB(frame).some(unit => H265.nalType(unit) >= 16 && H265.nalType(unit) <= 23),
+    isKeyframe: frame =>
+      H264.hasNalType(frame, byte => {
+        const type = (byte >> 1) & 0x3f;
+        return type >= 16 && type <= 23;
+      }),
     output: identity,
   },
   VP8: {
@@ -79,8 +83,7 @@ const VideoCodecs = {
       }),
     depacketize: Vp9.depacketize,
     isFrameStart: Vp9.isFrameStart,
-    // The frame is fully encrypted end to end, so the descriptor tells.
-    isKeyframe: (_frame, payloads) => Vp9.isKeyframe(payloads),
+    isKeyframe: frame => Vp9.isKeyframeData(frame),
     readKeyframe: Vp9.isKeyframeData,
     output: identity,
   },

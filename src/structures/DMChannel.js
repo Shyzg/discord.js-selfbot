@@ -1,6 +1,6 @@
 'use strict';
 
-const { userMention } = require('@discordjs/formatters');
+const { userMention } = require('@discordjs/builders');
 const { ChannelType } = require('discord-api-types/v10');
 const { BaseChannel } = require('./BaseChannel');
 const TextBasedChannel = require('./interfaces/TextBasedChannel');
@@ -141,18 +141,6 @@ class DMChannel extends BaseChannel {
   toString() {
     return userMention(this.recipientId);
   }
-
-  // These are here only for documentation purposes - they are implemented by TextBasedChannel
-  get lastMessage() {}
-  get lastPinAt() {}
-  send() {}
-  sendTyping() {}
-  createMessageCollector() {}
-  awaitMessages() {}
-  // Doesn't work on DM channels; fetchWebhooks() {}
-  // Doesn't work on DM channels; createWebhook() {}
-  // Doesn't work on DM channels; setRateLimitPerUser() {}
-  // Doesn't work on DM channels; setNSFW() {}
 }
 
 TextBasedChannel.applyToClass(DMChannel, true, ['fetchWebhooks', 'createWebhook', 'setRateLimitPerUser', 'setNSFW']);

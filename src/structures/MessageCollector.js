@@ -102,7 +102,7 @@ class MessageCollector extends Collector {
    */
   get endReason() {
     if (this.options.max && this.collected.size >= this.options.max) return 'limit';
-    if (this.options.maxProcessed && this.received === this.options.maxProcessed) return 'processedLimit';
+    if (this.options.maxProcessed && this.received >= this.options.maxProcessed) return 'processedLimit';
     return super.endReason;
   }
 
@@ -137,7 +137,7 @@ class MessageCollector extends Collector {
    * @returns {void}
    */
   _handleGuildDeletion(guild) {
-    if (guild.id === this.channel.guild?.id) {
+    if (guild.id === this.channel.guildId) {
       this.stop('guildDelete');
     }
   }

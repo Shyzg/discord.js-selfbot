@@ -40,7 +40,7 @@ const {
 const { JitterBuffer } = require('../src/client/voice/media/JitterBuffer');
 const { MediaConnection } = require('../src/client/voice/media/MediaConnection');
 const { OwnerMediaConnection } = require('../src/client/voice/media/MediaSender');
-const { StreamBroadcast } = require('../src/client/voice/media/StreamSessions');
+const { StreamBroadcast } = require('../src/client/voice/media/StreamBroadcast');
 const handlers = require('../src/client/websocket/handlers');
 const WebSocketShard = require('../src/client/websocket/WebSocketShard');
 const { resolveFile, resolveImage } = require('../src/util/DataResolver');

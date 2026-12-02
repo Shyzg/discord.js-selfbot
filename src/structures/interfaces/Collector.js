@@ -118,10 +118,13 @@ class Collector extends EventEmitter {
    * @emits Collector#collect
    */
   async handleCollect(...args) {
+    if (this.ended) return;
     const collectedId = await this.collect(...args);
+    if (this.ended) return;
 
     if (collectedId) {
       const filterResult = await this.filter(...args, this.collected);
+      if (this.ended) return;
       if (filterResult) {
         this.collected.set(collectedId, args[0]);
 
@@ -156,10 +159,10 @@ class Collector extends EventEmitter {
    * @emits Collector#dispose
    */
   async handleDispose(...args) {
-    if (!this.options.dispose) return;
+    if (!this.options.dispose || this.ended) return;
 
     const dispose = this.dispose(...args);
-    if (!dispose || !(await this.filter(...args)) || !this.collected.has(dispose)) return;
+    if (!dispose || !(await this.filter(...args, this.collected)) || this.ended || !this.collected.has(dispose)) return;
     this.collected.delete(dispose);
 
     /**

@@ -8,7 +8,7 @@ module.exports = (client, { d: data }, shard) => {
   if (guild) {
     guild.memberCount++;
     const member = guild.members._add(data);
-    if (shard.status === Status.Ready) {
+    if (shard.status === Status.Ready || shard.status === Status.Resuming) {
       /**
        * Emitted whenever a user joins a guild.
        * @event Client#guildMemberAdd

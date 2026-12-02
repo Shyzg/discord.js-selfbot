@@ -14,9 +14,6 @@ importers:
       '@discordjs/collection':
         specifier: 2.1.1
         version: 2.1.1
-      '@discordjs/formatters':
-        specifier: ^0.6.2
-        version: 0.6.2
       '@discordjs/rest':
         specifier: ^2.6.3
         version: 2.6.3

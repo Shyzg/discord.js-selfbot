@@ -133,6 +133,7 @@ class Guild extends AnonymousGuild {
      * @private
      */
     Object.defineProperty(this, '_subscription', { value: null, writable: true });
+    Object.defineProperty(this, '_memberListChannels', { value: null, writable: true });
   }
 
   /**
@@ -1493,7 +1494,7 @@ class Guild extends AnonymousGuild {
           return true;
         },
         destroy: () => {
-          this.client.voice.adapters.delete(this.id);
+          if (this.client.voice.adapters.get(this.id) === methods) this.client.voice.adapters.delete(this.id);
         },
       };
     };

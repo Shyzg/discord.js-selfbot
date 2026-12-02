@@ -62,6 +62,15 @@ class ClientUserSettings extends Base {
     Object.defineProperty(this, '_editQueue', { value: null, writable: true });
   }
 
+  _patchFields(fields, partial = false) {
+    if (partial) {
+      const replaced = new Set(fields.map(entry => entry.field));
+      this._fields = [...this._fields.filter(entry => !replaced.has(entry.field)), ...fields];
+    } else {
+      this._fields = fields;
+    }
+  }
+
   /**
    * Applies a base64 settings proto: a full one replaces the cache, a partial one replaces only the top-level fields
    * it carries (Discord always sends a top-level field whole).
@@ -70,12 +79,20 @@ class ClientUserSettings extends Base {
    * @private
    */
   _patch(proto, partial = false) {
-    const fields = decode(Buffer.from(proto ?? '', 'base64'));
-    if (partial) {
-      const replaced = new Set(fields.map(entry => entry.field));
-      this._fields = [...this._fields.filter(entry => !replaced.has(entry.field)), ...fields];
-    } else {
-      this._fields = fields;
+    this._patchFields(decode(Buffer.from(proto ?? '', 'base64')), partial);
+  }
+
+  _applyFields(fields, partial) {
+    const oldSettings = this._clone();
+    this._patchFields(fields, partial);
+    if (!sortedBytes(oldSettings._fields).equals(sortedBytes(this._fields))) {
+      /**
+       * Emitted when the client user's synced settings change, from this client or another device.
+       * @event Client#userSettingsUpdate
+       * @param {ClientUserSettings} oldSettings The settings before the change
+       * @param {ClientUserSettings} newSettings The settings after the change
+       */
+      this.client.emit(Events.UserSettingsUpdate, oldSettings, this);
     }
   }
 
@@ -86,17 +103,20 @@ class ClientUserSettings extends Base {
    * @private
    */
   _apply(proto, partial) {
-    const oldSettings = this._clone();
-    this._patch(proto, partial);
-    if (!sortedBytes(oldSettings._fields).equals(sortedBytes(this._fields))) {
-      /**
-       * Emitted when the client user's synced settings change, from this client or another device.
-       * @event Client#userSettingsUpdate
-       * @param {ClientUserSettings} oldSettings The settings before the change
-       * @param {ClientUserSettings} newSettings The settings after the change
-       */
-      this.client.emit(Events.UserSettingsUpdate, oldSettings, this);
-    }
+    this._applyFields(decode(Buffer.from(proto ?? '', 'base64')), partial);
+  }
+
+  _isStale() {
+    return this.client._destroyed || (this.client.user !== null && this.client.user.settings !== this);
+  }
+
+  _enqueue(fn) {
+    const queued = (this._editQueue ?? Promise.resolve()).then(async () => {
+      if (this._isStale()) throw new Error('Client was destroyed before settings request completed.');
+      return fn();
+    });
+    this._editQueue = queued.catch(() => {});
+    return queued;
   }
 
   get _statusSettings() {
@@ -146,8 +166,13 @@ class ClientUserSettings extends Base {
    * Fetches the settings from Discord.
    * @returns {Promise<ClientUserSettings>}
    */
-  async fetch() {
+  fetch() {
+    return this._enqueue(() => this._fetch());
+  }
+
+  async _fetch() {
     const { settings } = await this.client.rest.get(PRELOADED_ROUTE);
+    if (this._isStale()) throw new Error('Client was destroyed before settings request completed.');
     this._apply(settings, false);
     return this;
   }
@@ -178,9 +203,7 @@ class ClientUserSettings extends Base {
    */
   edit(options = {}) {
     // Every PATCH replaces StatusSettings whole: two edits built from the same snapshot would undo each other.
-    const queued = (this._editQueue ?? Promise.resolve()).then(() => this._edit(options));
-    this._editQueue = queued.catch(() => {});
-    return queued;
+    return this._enqueue(() => this._edit(options));
   }
 
   async _edit(options) {
@@ -199,7 +222,7 @@ class ClientUserSettings extends Base {
       encodedCustomStatus = encodeCustomStatus(customStatus);
     }
     // Without a cached proto, an edit would reset every StatusSettings field it does not set.
-    if (!this._fields.length) await this.fetch();
+    if (!this._fields.length) await this._fetch();
     // shortcut: no required_data_version is sent, so a change made on another device after the last
     // update this client saw can be overwritten. Send it if edits from several devices start clashing.
     let statusSettings = this._statusSettings;
@@ -226,11 +249,12 @@ class ClientUserSettings extends Base {
       { field: SETTINGS_STATUS, wireType: WireType.LengthDelimited, value: encode(statusSettings) },
     ]).toString('base64');
     const data = await this.client.rest.patch(PRELOADED_ROUTE, { body: { settings } });
+    if (this._isStale()) throw new Error('Client was destroyed before settings request completed.');
     const returned = data?.settings ?? settings;
     const decoded = decode(Buffer.from(returned, 'base64'));
     // Real Discord PATCH returns the full merged proto (including top-level versions field 1); partial responses omit it.
     const isFull = decoded.some(entry => entry.field === 1);
-    this._apply(returned, !isFull);
+    this._applyFields(decoded, !isFull);
     return this;
   }
 

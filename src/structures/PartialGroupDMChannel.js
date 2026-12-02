@@ -136,14 +136,6 @@ class PartialGroupDMChannel extends BaseChannel {
 
     return this.client.users.fetch(this.ownerId, options);
   }
-
-  // These are here only for documentation purposes - they are implemented by TextBasedChannel
-  get lastMessage() {}
-  get lastPinAt() {}
-  send() {}
-  sendTyping() {}
-  createMessageCollector() {}
-  awaitMessages() {}
 }
 
 TextBasedChannel.applyToClass(PartialGroupDMChannel, true, [

@@ -181,18 +181,27 @@ class GuildMemberManager extends CachedManager {
     let settled = false;
     const run = () =>
       new Promise((resolve, reject) => {
+        if (this.client._destroyed) {
+          settled = true;
+          if (this._memberListQueue === current) this._memberListQueue = null;
+          reject(new Error('Client was destroyed before member list fetch completed.'));
+          return;
+        }
         const collected = new Collection();
         let nextStart = 0;
         let requestedStart = 0;
         let subscribed = false;
         // Each op 37 replaces the guild's subscription, so keep the flags of a Guild#subscribe() in every frame.
-        const sendSubscription = channels =>
+        const sendSubscription = (channels, clearing = false) =>
           this.guild.shard.send({
             op: 37,
             d: {
               subscriptions: {
                 [this.guild.id]: {
-                  ...(this.guild._subscription ?? { typing: true, threads: false, activities: true }),
+                  ...(this.guild._subscription ??
+                    (clearing
+                      ? { typing: false, threads: false, activities: false }
+                      : { typing: true, threads: false, activities: true })),
                   channels,
                 },
               },
@@ -201,16 +210,24 @@ class GuildMemberManager extends CachedManager {
         const cleanup = () => {
           settled = true;
           clearTimeout(timer);
+          this.client._pendingWaits.delete(cancel);
           this.client.removeListener(Events.Raw, handler);
           this.client.decrementMaxListeners();
+          this.guild._memberListChannels = null;
           if (subscribed) {
             subscribed = false;
             // Clear the channel range subscription so Discord stops streaming updates and future calls get a fresh SYNC.
             try {
-              Promise.resolve(sendSubscription({})).catch(() => {});
+              Promise.resolve(sendSubscription({}, true)).catch(() => {});
             } catch {}
           }
           if (this._memberListQueue === current) this._memberListQueue = null;
+        };
+        const cancel = () => {
+          if (settled) return;
+          subscribed = false;
+          cleanup();
+          reject(new Error('Client was destroyed before member list fetch completed.'));
         };
         const failSend = error => {
           if (settled) return;
@@ -230,8 +247,10 @@ class GuildMemberManager extends CachedManager {
                 ];
           requestedStart = nextStart;
           nextStart += 100;
+          const channels = { [channelId]: window };
+          this.guild._memberListChannels = channels;
           try {
-            const pending = sendSubscription({ [channelId]: window });
+            const pending = sendSubscription(channels);
             subscribed = true;
             Promise.resolve(pending).catch(failSend);
           } catch (error) {
@@ -269,6 +288,7 @@ class GuildMemberManager extends CachedManager {
             if (sawTargetSync) sendNext();
           }
         };
+        this.client._pendingWaits.add(cancel);
         this.client.incrementMaxListeners();
         this.client.on(Events.Raw, handler);
         sendNext();
@@ -319,12 +339,21 @@ class GuildMemberManager extends CachedManager {
       const cleanup = () => {
         settled = true;
         clearTimeout(timeout);
+        this.client._pendingWaits.delete(cancel);
 
         this.client.removeListener(Events.Raw, rateLimitHandler);
         this.client.decrementMaxListeners();
         this.client.removeListener(Events.GuildMembersChunk, handler);
         this.client.decrementMaxListeners();
       };
+
+      const fail = error => {
+        if (settled) return;
+        cleanup();
+        reject(error);
+      };
+
+      const cancel = () => fail(new Error('Client was destroyed before members arrived.'));
 
       const timeout = setTimeout(() => {
         cleanup();
@@ -360,17 +389,12 @@ class GuildMemberManager extends CachedManager {
         }
       };
 
+      this.client._pendingWaits.add(cancel);
       this.client.incrementMaxListeners();
       this.client.on(Events.Raw, rateLimitHandler);
 
       this.client.incrementMaxListeners();
       this.client.on(Events.GuildMembersChunk, handler);
-
-      const fail = error => {
-        if (settled) return;
-        cleanup();
-        reject(error);
-      };
 
       try {
         Promise.resolve(

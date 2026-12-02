@@ -214,7 +214,7 @@ class ReactionCollector extends Collector {
    * @returns {void}
    */
   _handleGuildDeletion(guild) {
-    if (guild.id === this.message.guild?.id) {
+    if (guild.id === this.message.guildId) {
       this.stop('guildDelete');
     }
   }

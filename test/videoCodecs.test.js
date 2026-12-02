@@ -164,8 +164,8 @@ test('every codec gets its frames back after packetizing, whatever the payload s
         payloads.map((_, at) => at === 0),
       );
       assert.ok(Vp9.depacketize(payloads).equals(data), `VP9 frame ${index}`);
-      // VP9 is encrypted whole end to end, so the payload descriptor tells a keyframe.
-      assert.equal(Vp9.isKeyframe(payloads), keyframe);
+      assert.equal((payloads[0][0] & 0x40) === 0, keyframe, 'P bit reflects keyframe');
+      assert.equal(Vp9.isKeyframeData(data), keyframe);
       assert.equal(Vp9.depacketize(payloads.slice(0, -1)), null, 'the last packet is missing');
     }
     for (const [index, { data, keyframe }] of sample('AV1').entries()) {

@@ -43,27 +43,35 @@ function packetize(frame, { pictureId, keyframe, width, height }, maxPayload = M
  * @private
  */
 function descriptorLength(payload) {
+  if (!payload.length) return 1;
   const flags = payload[0];
   let length = 1;
-  if (flags & 0x80) length += payload[length] & 0x80 ? 2 : 1;
+  if (flags & 0x80) {
+    if (length >= payload.length) return payload.length + 1;
+    length += payload[length] & 0x80 ? 2 : 1;
+  }
   // Layer indices, plus TL0PICIDX in non-flexible mode.
   if (flags & 0x20) length += flags & 0x10 ? 1 : 2;
   // Up to three reference indices in flexible mode, each with a "more follow" bit.
   if (flags & 0x10 && flags & 0x40) {
-    for (let count = 0; count < 3 && length < payload.length; count++) {
+    for (let count = 0; count < 3; count++) {
+      if (length >= payload.length) return payload.length + 1;
       const more = payload[length] & 0x01;
       length++;
       if (!more) break;
     }
   }
   if (flags & 0x02) {
+    if (length >= payload.length) return payload.length + 1;
     const structure = payload[length];
     length++;
     if (structure & 0x10) length += ((structure >> 5) + 1) * 4;
     if (structure & 0x08) {
+      if (length >= payload.length) return payload.length + 1;
       const pictures = payload[length];
       length++;
-      for (let index = 0; index < pictures && length < payload.length; index++) {
+      for (let index = 0; index < pictures; index++) {
+        if (length >= payload.length) return payload.length + 1;
         const references = (payload[length] >> 2) & 0x03;
         length += 1 + references;
       }
@@ -87,23 +95,18 @@ const isFrameStart = payload => payload.length > 1 && (payload[0] & 0x08) !== 0;
  * @private
  */
 function depacketize(payloads) {
-  if (!payloads.length || !isFrameStart(payloads[0]) || !(payloads.at(-1)[0] & 0x04)) return null;
+  if (!payloads.length || !isFrameStart(payloads[0]) || !payloads.at(-1).length || !(payloads.at(-1)[0] & 0x04)) {
+    return null;
+  }
   const parts = [];
   for (const payload of payloads) {
     const length = descriptorLength(payload);
     if (length > payload.length) return null;
     parts.push(payload.subarray(length));
   }
-  return Buffer.concat(parts);
+  const frame = Buffer.concat(parts);
+  return frame.length ? frame : null;
 }
-
-/**
- * Whether a VP9 frame is a keyframe, from the P bit of its first packet's descriptor (the frame itself is encrypted).
- * @param {Buffer[]} payloads The frame's payloads
- * @returns {boolean}
- * @private
- */
-const isKeyframe = payloads => payloads.length > 0 && (payloads[0][0] & 0x40) === 0;
 
 /**
  * Whether a plain VP9 frame is a keyframe, from its uncompressed header (frame_type 0).
@@ -122,4 +125,4 @@ function isKeyframeData(frame) {
   return ((byte >> (shift - 1)) & 1) === 0;
 }
 
-module.exports = { depacketize, isFrameStart, isKeyframe, isKeyframeData, packetize };
+module.exports = { depacketize, isFrameStart, isKeyframeData, packetize };

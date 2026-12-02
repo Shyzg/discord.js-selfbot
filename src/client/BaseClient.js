@@ -69,13 +69,28 @@ class BaseClient extends EventEmitter {
   _initUserHeaders() {
     const { createUserProperties, fixUserRequestHeaders } = require('../util/UserProperties');
     const userProperties = createUserProperties();
-    Object.defineProperty(this, '_userProperties', { value: userProperties });
+    Object.defineProperty(this, '_userProperties', { value: userProperties, writable: true });
+    Object.defineProperty(this, '_customRestHeaders', { value: { ...this.options.rest.headers } });
     const inner = this.options.rest.makeRequest;
-    this.options.rest.headers = { ...userProperties.userHeaders, ...this.options.rest.headers };
+    this.options.rest.headers = { ...userProperties.userHeaders, ...this._customRestHeaders };
     this.options.rest.makeRequest = (url, init) => {
       fixUserRequestHeaders(init.headers);
       return inner(url, init);
     };
+  }
+
+  /**
+   * Regenerates per-launch web-client UUIDs and REST headers when switching accounts or resetting after destroy.
+   * @private
+   */
+  _refreshUserHeaders() {
+    if (!this._userProperties) return;
+    const { createUserProperties } = require('../util/UserProperties');
+    const userProperties = createUserProperties();
+    this._userProperties = userProperties;
+    const headers = { ...userProperties.userHeaders, ...this._customRestHeaders };
+    this.options.rest.headers = headers;
+    if (this.rest?.options) this.rest.options.headers = headers;
   }
 
   /**

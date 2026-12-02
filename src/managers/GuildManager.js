@@ -216,31 +216,15 @@ class GuildManager extends CachedManager {
   /**
    * Resolves a newly created guild from cache, waiting up to 10 seconds for its `guildCreate` gateway event.
    * @param {APIGuild} data The raw guild payload returned by REST
-   * @returns {Promise<Guild>|Guild}
+   * @returns {Promise<Guild>}
    * @private
    */
-  _waitForGuild(data) {
-    if (this.cache.has(data.id)) return this.cache.get(data.id);
-
-    return new Promise(resolve => {
-      const resolveGuild = guild => {
-        this.client.off(Events.GuildCreate, handleGuild);
-        this.client.decrementMaxListeners();
-        resolve(guild);
-      };
-
-      const handleGuild = guild => {
-        if (guild.id === data.id) {
-          clearTimeout(timeout);
-          resolveGuild(guild);
-        }
-      };
-
-      this.client.incrementMaxListeners();
-      this.client.on(Events.GuildCreate, handleGuild);
-
-      const timeout = setTimeout(() => resolveGuild(this._add(data)), 10_000).unref();
-    });
+  async _waitForGuild(data) {
+    const lifecycle = this.client._lifecycleId;
+    const guild = await this.client._waitForCreate(Events.GuildCreate, data.id, this);
+    if (guild) return guild;
+    if (this.client._destroyed || this.client._lifecycleId !== lifecycle) return this._add(data, false);
+    return this._add(data);
   }
 
   /**
@@ -313,9 +297,18 @@ class GuildManager extends CachedManager {
       const cleanup = () => {
         settled = true;
         clearTimeout(timeout);
+        this.client._pendingWaits.delete(cancel);
         this.client.removeListener(Events.SoundboardSounds, handler);
         this.client.decrementMaxListeners();
       };
+
+      const fail = error => {
+        if (settled) return;
+        cleanup();
+        reject(error);
+      };
+
+      const cancel = () => fail(new Error('Client was destroyed before soundboard sounds arrived.'));
 
       const handler = (soundboardSounds, guild) => {
         if (!remainingGuildIds.has(guild.id)) return;
@@ -337,14 +330,9 @@ class GuildManager extends CachedManager {
         reject(new DiscordjsError(ErrorCodes.GuildSoundboardSoundsTimeout));
       }, time).unref();
 
+      this.client._pendingWaits.add(cancel);
       this.client.incrementMaxListeners();
       this.client.on(Events.SoundboardSounds, handler);
-
-      const fail = error => {
-        if (settled) return;
-        cleanup();
-        reject(error);
-      };
 
       try {
         Promise.resolve(
@@ -447,7 +435,16 @@ class GuildManager extends CachedManager {
       const batch = guilds.slice(index, index + 100);
       frames.push({
         op: 37,
-        d: { subscriptions: Object.fromEntries(batch.map(guild => [guild.id, guild._subscription])) },
+        d: {
+          subscriptions: Object.fromEntries(
+            batch.map(guild => [
+              guild.id,
+              guild._memberListChannels
+                ? { ...guild._subscription, channels: guild._memberListChannels }
+                : guild._subscription,
+            ]),
+          ),
+        },
       });
     }
     await Promise.all(frames.map(frame => shard.send(frame)));
