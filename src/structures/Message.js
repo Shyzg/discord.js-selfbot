@@ -867,12 +867,15 @@ class Message extends Base {
     if (!this.channel) throw new DiscordjsError(ErrorCodes.ChannelNotCached);
     await this.channel.messages.react(this.id, emoji);
 
+    const resolved = resolvePartialEmoji(emoji);
+    const cached = resolved?.id ? this.client._findGuildEmoji(resolved.id) : null;
+
     return this.client.actions.MessageReactionAdd.handle(
       {
         [this.client.actions.injectedUser]: this.client.user,
         [this.client.actions.injectedChannel]: this.channel,
         [this.client.actions.injectedMessage]: this,
-        emoji: resolvePartialEmoji(emoji),
+        emoji: cached ? { id: cached.id, name: cached.name, animated: cached.animated } : resolved,
       },
       true,
     ).reaction;

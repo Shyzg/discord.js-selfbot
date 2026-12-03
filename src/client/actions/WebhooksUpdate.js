@@ -2,6 +2,7 @@
 
 const process = require('node:process');
 const Action = require('./Action');
+const Events = require('../../util/Events');
 
 let deprecationEmitted = false;
 
@@ -11,14 +12,13 @@ class WebhooksUpdate extends Action {
     const channel = client.channels.cache.get(data.channel_id);
     if (!channel) return;
 
-    // TODO: change to Events.WebhooksUpdate in the next major version
     /**
      * Emitted whenever a channel has its webhooks changed.
      * @event Client#webhooksUpdate
      * @param {TextChannel|NewsChannel|VoiceChannel|StageChannel|ForumChannel|MediaChannel} channel
      * The channel that had a webhook update
      */
-    client.emit('webhooksUpdate', channel);
+    client.emit(Events.WebhooksUpdate, channel);
 
     /**
      * Emitted whenever a channel has its webhooks changed.

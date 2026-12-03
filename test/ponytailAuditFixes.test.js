@@ -9,20 +9,26 @@ const EventEmitter = require('node:events');
 const { mock, test } = require('node:test');
 const { setImmediate: tick } = require('node:timers/promises');
 const { WebSocketManager: WSWebSocketManager } = require('@discordjs/ws');
-const { ChannelType, ComponentType, MessageFlags } = require('discord-api-types/v10');
+const { AutoModerationActionType, ChannelType, ComponentType, MessageFlags } = require('discord-api-types/v10');
 const cjs = require('../src');
-const { Client, Events, LimitedCollection, MessageCollector, ReactionCollector, Status } = cjs;
+const { Client, Events, Invite, LimitedCollection, MessageCollector, Modal, ReactionCollector, Status } = cjs;
 const { VideoCodecs } = require('../src/client/voice/media/Codecs');
 const { DaveSession } = require('../src/client/voice/media/Dave');
 const H264 = require('../src/client/voice/media/H264');
+const { IvfReader } = require('../src/client/voice/media/Ivf');
 const { JitterBuffer } = require('../src/client/voice/media/JitterBuffer');
 const { MediaConnection, VoiceOpcodes } = require('../src/client/voice/media/MediaConnection');
+const { ViewerMediaConnection } = require('../src/client/voice/media/MediaReceiver');
 const Rtp = require('../src/client/voice/media/Rtp');
 const { StreamBroadcast } = require('../src/client/voice/media/StreamBroadcast');
 const Vp9 = require('../src/client/voice/media/Vp9');
 const handlers = require('../src/client/websocket/handlers');
 const WebSocketShard = require('../src/client/websocket/WebSocketShard');
+const ChannelManager = require('../src/managers/ChannelManager');
+const DirectoryChannel = require('../src/structures/DirectoryChannel');
+const ThreadChannel = require('../src/structures/ThreadChannel');
 const { WireType, encode } = require('../src/util/Protobuf');
+const { _transformAPIAutoModerationAction } = require('../src/util/Transformers');
 
 const readyShard = { id: 0, status: Status.Ready, checkReady() {} };
 const TRAILER = Buffer.from([0x12, 0x34, 0x00, 0x08, 0xfa, 0xfa]);
@@ -974,6 +980,312 @@ test('Collectors, LimitedCollection, O(1) DM lookup, DJSError, and private Util 
     code: 'EmojiType',
     message: 'Emoji must be a string or GuildEmoji/ReactionEmoji',
   });
+
+  await client.destroy();
+});
+
+test('Concurrent login isolation, Collector destroy/category/filter-dispose, and direct account-switch lifecycle', async () => {
+  // 1) Overlapping Client#login() calls must not destroy the newer attempt.
+  const loginClient = new Client();
+  let calls = 0;
+  let finishSecond;
+  loginClient.ws.connect = function () {
+    calls++;
+    const n = calls;
+    if (this._cancelConnect) {
+      this._cancelConnect(new Error('Superseded by a new WebSocket connection attempt.'));
+      this._cancelConnect = null;
+    }
+    return new Promise((resolve, reject) => {
+      this._cancelConnect = reject;
+      if (n === 2) finishSecond = resolve;
+    });
+  };
+  const first = assert.rejects(loginClient.login('token-1'), /Superseded/);
+  const second = loginClient.login('token-2');
+  await tick();
+  finishSecond();
+  await first;
+  assert.equal(await second, 'token-2');
+  assert.equal(loginClient.token, 'token-2');
+  assert.equal(loginClient._destroyed, false);
+
+  // 2) Direct login(tokenB) bumps _lifecycleId so stale queued fetchMemberList and _waitForGuild abort.
+  const client = new Client();
+  const sent = [];
+  client.ws.shards.set(0, { id: 0, status: Status.Ready, send: payload => sent.push(payload) });
+  handlers.READY(
+    client,
+    {
+      d: {
+        user: { id: '1', username: 'me' },
+        guilds: [
+          {
+            id: '10',
+            name: 'G',
+            channels: [
+              { id: 'cat1', type: ChannelType.GuildCategory, name: 'Cat' },
+              { id: '11', type: ChannelType.GuildText, name: 'gen', parent_id: 'cat1' },
+            ],
+          },
+        ],
+      },
+    },
+    readyShard,
+  );
+  const guild = client.guilds.cache.get('10');
+  guild.shardId = 0;
+  const ch = client.channels.cache.get('11');
+  const cat = client.channels.cache.get('cat1');
+
+  // 3) Deleting a parent category must NOT stop a MessageCollector on a child text channel.
+  const catCol = ch.createMessageCollector();
+  client.emit(Events.ChannelDelete, cat);
+  assert.equal(catCol.ended, false);
+
+  // 4) ReactionCollector with dispose:true checks filter before emitting remove or decrementing total.
+  const msg = ch.messages._add({ id: 'm1', channel_id: '11', guild_id: '10', author: { id: '1', username: 'me' } });
+  const rc = msg.createReactionCollector({
+    dispose: true,
+    filter: (r, u) => (u.id === 'u1' && r.emoji.name === '👍') || (u.id === 'u2' && r.emoji.name === '🔥'),
+  });
+  const u1 = { id: 'u1' };
+  const u2 = { id: 'u2' };
+  const thumbs = { message: msg, emoji: { id: null, name: '👍' }, count: 1, users: { cache: new Map([['u1', u1]]) } };
+  const fire = { message: msg, emoji: { id: null, name: '🔥' }, count: 1, users: { cache: new Map([['u2', u2]]) } };
+  let removed = 0;
+  rc.on('remove', () => removed++);
+  await rc.handleCollect(thumbs, u1);
+  await rc.handleCollect(fire, u2);
+  await rc.handleCollect(fire, u1); // rejected by filter
+  await rc.handleDispose(fire, u1); // also rejected by filter
+  assert.equal(removed, 0);
+  assert.equal(rc.total, 2);
+  assert.equal(rc.users.has('u1'), true);
+
+  // 5) client.destroy() stops active collectors and clears their client listeners.
+  const mcCountBefore = client.listenerCount(Events.MessageCreate);
+  assert.ok(mcCountBefore >= 1);
+  const queued1 = assert.rejects(guild.members.fetchMemberList('11', { limit: 1, time: 60_000 }), /destroyed/i);
+  const queued2 = assert.rejects(guild.members.fetchMemberList('11', { limit: 1, time: 60_000 }), /destroyed/i);
+  const waitGuild = client.guilds._waitForGuild({ id: '999', name: 'OldGuild' });
+  await client.destroy();
+  // Immediately start a new login so client._destroyed becomes false before queued2's microtask runs.
+  client.ws.connect = () => new Promise(() => {});
+  client.login('token-b').catch(() => {});
+  await tick();
+
+  assert.equal(catCol.ended, true);
+  assert.equal(rc.ended, true);
+  assert.equal(client.listenerCount(Events.MessageCreate), 0);
+  assert.equal(client.listenerCount(Events.MessageReactionAdd), 0);
+  await queued1;
+  await queued2;
+  await waitGuild;
+  assert.equal(client.guilds.cache.has('999'), false);
+  await client.destroy();
+});
+
+test('Interactions/Modal, Streams closing, Invite/Transformers/Ivf/GuildMember/Thread/Managers/WebhooksUpdate fixes', async t => {
+  const client = new Client();
+  client.ws.shards.set(0, { id: 0, status: Status.Ready, send() {} });
+  handlers.READY(
+    client,
+    {
+      d: {
+        user: { id: '1', username: 'me' },
+        guilds: [
+          {
+            id: '10',
+            name: 'G',
+            channels: [{ id: '11', type: ChannelType.GuildText, name: 'gen' }],
+          },
+        ],
+      },
+    },
+    readyShard,
+  );
+  const ch = client.channels.cache.get('11');
+  const posts = [];
+  client.rest.post = async (_route, options) => {
+    posts.push(options.body);
+  };
+
+  // 1) Pre-placeholder MESSAGE_UPDATE must not hijack a deferred reply, and MESSAGE_DELETE cancels the placeholder.
+  const msg = ch.messages._add(
+    {
+      id: '50',
+      channel_id: '11',
+      guild_id: '10',
+      author: { id: '2', username: 'bot' },
+      application_id: '2',
+      components: [{ type: 1, components: [{ type: ComponentType.Button, style: 1, custom_id: 'go', label: 'Go' }] }],
+    },
+    false,
+  );
+  const click1 = msg.clickButton('go');
+  await tick();
+  const nonce1 = posts.at(-1).nonce;
+  client.emit(Events.Raw, { t: 'MESSAGE_UPDATE', d: { id: '50', channel_id: '11', content: 'unrelated' } });
+  client.emit(Events.Raw, { t: 'INTERACTION_CREATE', d: { id: 'int1', nonce: nonce1 } });
+  const thinking = ch.messages._add({
+    id: '51',
+    channel_id: '11',
+    guild_id: '10',
+    author: { id: '2', username: 'bot' },
+    content: '',
+    flags: MessageFlags.Loading,
+    interaction_metadata: {
+      id: 'int1',
+      type: 3,
+      user: { id: '1', username: 'me' },
+      authorizing_integration_owners: {},
+    },
+  });
+  client.emit(Events.MessageCreate, thinking);
+  client.emit(Events.Raw, { t: 'INTERACTION_SUCCESS', d: { id: 'int1', nonce: nonce1 } });
+  client.emit(Events.Raw, { t: 'MESSAGE_DELETE', d: { id: '51', channel_id: '11' } });
+  assert.equal(await click1, null);
+
+  // 2) Component edit in an uncached channel still resolves, and Modal keeps guildId and radio/select defaults.
+  client.channels.cache.delete('11');
+  const click2 = msg.clickButton('go');
+  await tick();
+  const nonce2 = posts.at(-1).nonce;
+  client.emit(Events.Raw, { t: 'INTERACTION_CREATE', d: { id: 'int2', nonce: nonce2 } });
+  client.emit(Events.Raw, { t: 'MESSAGE_UPDATE', d: { id: '50', channel_id: '11', content: 'uncached-edit' } });
+  client.emit(Events.Raw, { t: 'INTERACTION_SUCCESS', d: { id: 'int2', nonce: nonce2 } });
+  assert.equal((await click2).content, 'uncached-edit');
+
+  const click3 = msg.clickButton('go');
+  await tick();
+  const nonce3 = posts.at(-1).nonce;
+  client.emit(Events.Raw, {
+    t: 'INTERACTION_MODAL_CREATE',
+    d: {
+      id: 'm1',
+      nonce: nonce3,
+      channel_id: '11',
+      custom_id: 'form',
+      title: 'Form',
+      application: { id: '2' },
+      components: [
+        {
+          type: ComponentType.Label,
+          label: 'Radio',
+          component: {
+            type: ComponentType.RadioGroup,
+            custom_id: 'rg',
+            options: [
+              { value: 'optA', label: 'A', default: true },
+              { value: 'optB', label: 'B' },
+            ],
+          },
+        },
+        {
+          type: ComponentType.Label,
+          label: 'Select',
+          component: {
+            type: ComponentType.StringSelect,
+            custom_id: 'sel',
+            options: [
+              { value: 's1', label: 'S1', default: true },
+              { value: 's2', label: 'S2' },
+            ],
+          },
+        },
+      ],
+    },
+  });
+  const modal = await click3;
+  assert.ok(modal instanceof Modal);
+  assert.equal(modal.guildId, '10');
+  const submitP = modal.submit({});
+  await tick();
+  const submitBody = posts.at(-1);
+  assert.equal(submitBody.guild_id, '10');
+  assert.deepEqual(submitBody.data.components, [
+    { type: ComponentType.Label, component: { type: ComponentType.RadioGroup, custom_id: 'rg', value: 'optA' } },
+    { type: ComponentType.Label, component: { type: ComponentType.StringSelect, custom_id: 'sel', values: ['s1'] } },
+  ]);
+  client.emit(Events.Raw, { t: 'INTERACTION_FAILURE', d: { id: 'int3', nonce: submitBody.nonce, reason_code: 1 } });
+  await assert.rejects(submitP, { code: 'InteractionFailed' });
+
+  // 3) STREAM_UPDATE ignored while _closing, and CLOSE_TIMEOUT clears dead cache entry.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const key = 'guild:10:11:1';
+  handlers.STREAM_CREATE(client, { d: { stream_key: key, viewer_ids: [] } });
+  client.streams._closeSession(null, key);
+  const streamEvents = [];
+  client.on(Events.StreamCreate, s => streamEvents.push(['create', s.key]));
+  client.on(Events.StreamUpdate, (_o, n) => streamEvents.push(['update', n.key]));
+  handlers.STREAM_UPDATE(client, { d: { stream_key: key, viewer_ids: ['2'] } });
+  assert.deepEqual(streamEvents, []);
+  t.mock.timers.tick(5_000);
+  assert.equal(client.streams.cache.has(key), false);
+  t.mock.timers.reset();
+
+  // 4) Invite with channel:null, AutoMod action without metadata, split extended IVF header,
+  //    GuildMember partial avatarDecorationData, ThreadChannel#createWebhook, ChannelManager iterable,
+  //    VoiceStateManager cache:false, DirectoryChannel unknown guild, WebhooksUpdate, MediaReceiver rtx_ssrc.
+  const friendInvite = new Invite(client, { code: 'friend', type: 2, channel: null });
+  assert.equal(friendInvite.channel, null);
+  assert.equal(friendInvite.channelId, null);
+
+  assert.deepEqual(_transformAPIAutoModerationAction({ type: AutoModerationActionType.BlockMessage }), {
+    type: AutoModerationActionType.BlockMessage,
+    metadata: { durationSeconds: null, channelId: null, customMessage: null },
+  });
+
+  const ivf = new IvfReader('VP8');
+  const hdr = Buffer.alloc(64);
+  hdr.write('DKIF', 0, 'latin1');
+  hdr.writeUInt16LE(64, 6);
+  hdr.write('VP80', 8, 'latin1');
+  hdr.writeUInt16LE(640, 12);
+  hdr.writeUInt16LE(480, 14);
+  hdr.writeUInt32LE(30, 16);
+  hdr.writeUInt32LE(1, 20);
+  const fHdr = Buffer.alloc(12);
+  fHdr.writeUInt32LE(4, 0);
+  fHdr.writeBigUInt64LE(1n, 4);
+  const fullIvf = Buffer.concat([hdr, fHdr, Buffer.from([1, 2, 3, 4])]);
+  assert.equal(ivf.push(fullIvf.subarray(0, 40)).length, 0);
+  const frames = ivf.push(fullIvf.subarray(40));
+  assert.equal(frames.length, 1);
+  assert.deepEqual(frames[0].data, Buffer.from([1, 2, 3, 4]));
+
+  const guild = client.guilds.cache.get('10');
+  const member = guild.members._add({
+    user: { id: '2', username: 'bob' },
+    roles: [],
+    avatar_decoration_data: { asset: 'a_1', sku_id: '9' },
+  });
+  member._patch({ user: { id: '2', username: 'bob' }, roles: [] });
+  assert.deepEqual(member.avatarDecorationData, { asset: 'a_1', skuId: '9' });
+
+  assert.equal('createWebhook' in ThreadChannel.prototype, false);
+
+  const cm = new ChannelManager(client, [{ id: 'dm9', type: ChannelType.DM, recipients: [{ id: '2' }] }]);
+  assert.equal(cm._dmChannels.get('2'), 'dm9');
+
+  const vs = guild.voiceStates._add({ user_id: '2', channel_id: '11', self_mute: false });
+  const uncachedVs = guild.voiceStates._add({ user_id: '2', channel_id: '11', self_mute: true }, false);
+  assert.equal(vs.selfMute, false);
+  assert.equal(uncachedVs.selfMute, true);
+
+  const dir = new DirectoryChannel(undefined, { id: 'd1', guild_id: '10', name: 'Hub', type: 14 }, client);
+  assert.equal(dir.guildId, '10');
+
+  client.channels.cache.set('11', ch);
+  let webhookUpdated = null;
+  client.on(Events.WebhooksUpdate, target => (webhookUpdated = target));
+  client.actions.WebhooksUpdate.handle({ channel_id: '11' });
+  assert.equal(webhookUpdated, ch);
+
+  const viewerConn = new ViewerMediaConnection({ userId: '1', codecs: ['H264'], quality: 100 });
+  viewerConn.onVideo({ user_id: '2', video_ssrc: 1000, rtx_ssrc: 2000 });
+  assert.equal(viewerConn.rtxPrimaries.get(2000), 1000);
 
   await client.destroy();
 });

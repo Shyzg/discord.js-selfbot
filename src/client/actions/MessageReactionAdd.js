@@ -47,7 +47,7 @@ class MessageReactionAdd extends Action {
     });
     if (!reaction) return false;
     reaction._add(user, data.burst);
-    if (fromStructure) return { message, reaction, user };
+    if (fromStructure === true) return { message, reaction, user };
     /**
      * Provides additional information about altered reaction
      * @typedef {Object} MessageReactionEventDetails

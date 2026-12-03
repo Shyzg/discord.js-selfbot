@@ -54,6 +54,8 @@ class ClientUserSettings extends Base {
      */
     this._fields = [];
 
+    this._lifecycleId = client._lifecycleId;
+
     /**
      * The tail of the pending edits, so each one starts from the result of the one before
      * @type {?Promise<void>}
@@ -107,7 +109,9 @@ class ClientUserSettings extends Base {
   }
 
   _isStale() {
-    return this.client._destroyed || (this.client.user !== null && this.client.user.settings !== this);
+    return (
+      this.client._destroyed || this.client._lifecycleId !== this._lifecycleId || this.client.user?.settings !== this
+    );
   }
 
   _enqueue(fn) {

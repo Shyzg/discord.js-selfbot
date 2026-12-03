@@ -35,6 +35,12 @@ class Modal extends Base {
     this.channelId = data.channel_id;
 
     /**
+     * The id of the guild the modal was opened in, if any
+     * @type {?Snowflake}
+     */
+    this.guildId = data.guild_id ?? this.channel?.guildId ?? null;
+
+    /**
      * The id of the application that opened the modal
      * @type {?Snowflake}
      */

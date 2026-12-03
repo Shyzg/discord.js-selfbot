@@ -4,6 +4,7 @@ const { GoLiveStream } = require('../../../structures/GoLiveStream');
 const Events = require('../../../util/Events');
 
 module.exports = (client, { d: data }) => {
+  if (client.streams._closing.has(data.stream_key)) return;
   const existing = client.streams.cache.get(data.stream_key);
   if (!existing) {
     const stream = new GoLiveStream(client, data);

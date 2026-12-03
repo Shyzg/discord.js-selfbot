@@ -20,7 +20,7 @@ class DirectoryChannel extends BaseChannel {
      * The id of the guild the channel is in
      * @type {Snowflake}
      */
-    this.guildId = guild.id;
+    this.guildId = guild?.id ?? data.guild_id ?? null;
   }
 
   _patch(data) {

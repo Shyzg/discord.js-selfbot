@@ -236,7 +236,7 @@ class Client extends BaseClient {
     token = token.replace(/^(Bot|Bearer)\s*/i, '');
     if (!token) throw new DiscordjsError(ErrorCodes.TokenInvalid);
     if (this._destroying) await this._destroying;
-    const lifecycle = this._lifecycleId;
+    const lifecycle = ++this._lifecycleId;
     this.token = token;
     this.rest.setToken(token);
     if (this._destroyed) {
@@ -255,7 +255,7 @@ class Client extends BaseClient {
       if (this._lifecycleId !== lifecycle) throw new Error('Client was destroyed while connecting.');
       return this.token;
     } catch (error) {
-      await this.destroy().catch(() => {});
+      if (this._lifecycleId === lifecycle) await this.destroy().catch(() => {});
       throw error;
     }
   }

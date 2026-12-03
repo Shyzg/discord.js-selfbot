@@ -16,8 +16,11 @@ class ChannelManager extends CachedManager {
   static _warnOnCacheOverride = true;
 
   constructor(client, iterable) {
-    super(client, BaseChannel, iterable);
+    super(client, BaseChannel);
     Object.defineProperty(this, '_dmChannels', { value: new Map() });
+    if (iterable) {
+      for (const item of iterable) this._add(item);
+    }
   }
 
   _indexDM(channel) {

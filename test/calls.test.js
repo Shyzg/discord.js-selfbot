@@ -140,3 +140,27 @@ test('a READY and an account switch forget the calls of the old session', () => 
   client._clearAccountState();
   assert.equal(client.calls.size, 0);
 });
+
+test('switching directly between two cached calls emits leave for the old call and join for the new call', () => {
+  const client = readyClient();
+  handlers.CALL_CREATE(client, {
+    d: { channel_id: '100', message_id: '500', ringing: [], voice_states: [voiceState('2', { channel_id: '100' })] },
+  });
+  handlers.CALL_CREATE(client, {
+    d: { channel_id: '200', message_id: '600', ringing: [], voice_states: [] },
+  });
+
+  const events = [];
+  client.on(Events.CallVoiceStateUpdate, (oldState, newState, call) => {
+    events.push([call.channelId, oldState?.channelId ?? null, newState.channelId]);
+  });
+
+  handlers.VOICE_STATE_UPDATE(client, { d: voiceState('2', { channel_id: '200' }) });
+
+  assert.equal(client.calls.get('100').voiceStates.has('2'), false);
+  assert.equal(client.calls.get('200').voiceStates.has('2'), true);
+  assert.deepEqual(events, [
+    ['100', '100', null],
+    ['200', null, '200'],
+  ]);
+});

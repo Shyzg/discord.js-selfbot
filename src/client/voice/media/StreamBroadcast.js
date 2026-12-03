@@ -179,6 +179,7 @@ class StreamBroadcast extends StreamSession {
         if (this.paused) {
           // Silence when the pause starts, and a new talkspurt on resume.
           if (!pacing.paused) pacing.resumeAt = this._sendSilence(timestamp);
+          if (((this.audioTimestamp - pacing.resumeAt) | 0) < 0) this.audioTimestamp = pacing.resumeAt;
           pacing.paused = true;
           pacing.marker = true;
           continue;

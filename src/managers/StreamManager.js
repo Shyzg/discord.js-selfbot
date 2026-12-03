@@ -354,6 +354,7 @@ class StreamManager extends BaseManager {
     const timer = timers
       .setTimeout(() => {
         this._closing.delete(key);
+        this.cache.delete(key);
         resolve();
       }, CLOSE_TIMEOUT)
       .unref();

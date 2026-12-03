@@ -71,9 +71,7 @@ class VoiceStateUpdate extends Action {
       if (other === call || !other.voiceStates.has(data.user_id)) continue;
       const oldOther = other.voiceStates.get(data.user_id);
       other.voiceStates.delete(data.user_id);
-      if (!call) {
-        client.emit(Events.CallVoiceStateUpdate, oldOther, callVoiceState({ ...data, channel_id: null }), other);
-      }
+      client.emit(Events.CallVoiceStateUpdate, oldOther, callVoiceState({ ...data, channel_id: null }), other);
     }
     if (!call) return;
 
