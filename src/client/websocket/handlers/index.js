@@ -1,8 +1,11 @@
 'use strict';
 
-const actionHandler = name => (client, packet, shard) => {
-  client.actions[name].handle(packet.d, shard);
-};
+const actionHandler =
+  (name, withShard = false) =>
+  (client, packet, shard) => {
+    if (withShard) client.actions[name].handle(packet.d, shard);
+    else client.actions[name].handle(packet.d);
+  };
 
 const handlers = Object.fromEntries([
   ['APPLICATION_COMMAND_PERMISSIONS_UPDATE', actionHandler('ApplicationCommandPermissionsUpdate')],
@@ -24,8 +27,8 @@ const handlers = Object.fromEntries([
   ['GUILD_INTEGRATIONS_UPDATE', actionHandler('GuildIntegrationsUpdate')],
   ['GUILD_MEMBERS_CHUNK', require('./GUILD_MEMBERS_CHUNK')],
   ['GUILD_MEMBER_ADD', require('./GUILD_MEMBER_ADD')],
-  ['GUILD_MEMBER_REMOVE', actionHandler('GuildMemberRemove')],
-  ['GUILD_MEMBER_UPDATE', actionHandler('GuildMemberUpdate')],
+  ['GUILD_MEMBER_REMOVE', actionHandler('GuildMemberRemove', true)],
+  ['GUILD_MEMBER_UPDATE', actionHandler('GuildMemberUpdate', true)],
   ['GUILD_ROLE_CREATE', actionHandler('GuildRoleCreate')],
   ['GUILD_ROLE_DELETE', actionHandler('GuildRoleDelete')],
   ['GUILD_ROLE_UPDATE', actionHandler('GuildRoleUpdate')],

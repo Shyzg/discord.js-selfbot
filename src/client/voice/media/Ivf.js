@@ -47,6 +47,8 @@ class IvfReader {
       if (this.data.toString('latin1', 0, 4) !== 'DKIF' || this.data.toString('latin1', 8, 12) !== FourCC[this.codec]) {
         throw new DiscordjsError(ErrorCodes.StreamInputInvalid, `${this.codec} video in an IVF stream`);
       }
+      const headerLength = Math.max(HEADER_LENGTH, this.data.readUInt16LE(6));
+      if (this.data.length < headerLength) return frames;
       this.header = {
         fourcc: this.data.toString('latin1', 8, 12),
         width: this.data.readUInt16LE(12),
@@ -55,7 +57,7 @@ class IvfReader {
         rate: this.data.readUInt32LE(16) || 1,
         scale: this.data.readUInt32LE(20) || 1,
       };
-      this.data = this.data.subarray(Math.max(HEADER_LENGTH, this.data.readUInt16LE(6)));
+      this.data = this.data.subarray(headerLength);
     }
     while (this.data.length >= FRAME_HEADER_LENGTH) {
       const size = this.data.readUInt32LE(0);

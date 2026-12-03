@@ -241,3 +241,47 @@ test('fetch reads the preloaded settings proto', async () => {
   assert.deepEqual(routes, ['/users/@me/settings-proto/1']);
   assert.equal(client.user.settings.customStatus, null);
 });
+
+test('queued settings edits do not fire on Account B across destroy + re-login or direct account switch', async () => {
+  const client = readyClient();
+  const settingsA = client.user.settings;
+  const tokensUsed = [];
+  let releaseFirst;
+  client.token = 'TOKEN_A';
+  client.rest.patch = async (_route, options) => {
+    tokensUsed.push(client.token);
+    if (tokensUsed.length === 1) await new Promise(resolve => (releaseFirst = resolve));
+    return { settings: options.body.settings };
+  };
+
+  const p1 = settingsA.setStatus('idle');
+  const p2 = settingsA.setCustomStatus({ text: 'secret A' });
+  await new Promise(resolve => setImmediate(resolve));
+
+  await client.destroy();
+  client.ws.connect = () => new Promise(() => {});
+  client.login('TOKEN_B').catch(() => {});
+  await new Promise(resolve => setImmediate(resolve));
+
+  let emitted = false;
+  client.on(Events.UserSettingsUpdate, () => (emitted = true));
+  releaseFirst();
+
+  await assert.rejects(p1, /destroyed/i);
+  await assert.rejects(p2, /destroyed/i);
+  assert.deepEqual(tokensUsed, ['TOKEN_A']);
+  assert.equal(emitted, false);
+});
+
+test('malformed USER_SETTINGS_PROTO_UPDATE emits Debug instead of throwing out of gateway dispatch', () => {
+  const client = readyClient();
+  const debugs = [];
+  client.on(Events.Debug, msg => debugs.push(msg));
+
+  assert.doesNotThrow(() => {
+    handlers.USER_SETTINGS_PROTO_UPDATE(client, {
+      d: { settings: { type: 1, proto: Buffer.from([0x0b]).toString('base64') }, partial: true },
+    });
+  });
+  assert.ok(debugs.some(msg => msg.includes('USER_SETTINGS_PROTO_UPDATE')));
+});

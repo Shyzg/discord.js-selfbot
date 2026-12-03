@@ -120,6 +120,7 @@ import {
   ForumLayoutType,
   GatewayActivity,
   GatewayDispatchEvents,
+  GatewayDispatchPayload,
   GatewayIntentBits,
   GatewayVoiceChannelEffectSendDispatchData,
   GatewayVoiceServerUpdateDispatchData,
@@ -3744,6 +3745,7 @@ export class Modal extends Base {
   public customId: string;
   public title: string;
   public channelId: Snowflake;
+  public guildId: Snowflake | null;
   public applicationId: Snowflake | null;
   public components: APIModalInteractionResponseCallbackComponent[];
   public get channel(): TextBasedChannel | null;
@@ -4700,8 +4702,9 @@ export interface ClientEvents {
     user: User | PartialUser,
     details: MessageReactionEventDetails,
   ];
-  messageUpdate: [oldMessage: Message | PartialMessage, newMessage: Message];
+  messageUpdate: [oldMessage: Message | PartialMessage, newMessage: Message | PartialMessage];
   presenceUpdate: [oldPresence: Presence | null, newPresence: Presence];
+  raw: [packet: GatewayDispatchPayload, shardId: number];
   relationshipAdd: [relationship: Relationship, shouldNotify: boolean];
   relationshipRemove: [relationship: Relationship];
   relationshipUpdate: [oldRelationship: Relationship | null, newRelationship: Relationship];
@@ -4722,7 +4725,7 @@ export interface ClientEvents {
   ];
   threadUpdate: [oldThread: AnyThreadChannel, newThread: AnyThreadChannel];
   typingStart: [typing: Typing];
-  userNoteUpdate: [user: User, oldNote: string | null, newNote: string | null];
+  userNoteUpdate: [user: User | PartialUser, oldNote: string | null, newNote: string | null];
   userPresenceUpdate: [oldPresence: Presence | null, newPresence: Presence];
   userSettingsUpdate: [oldSettings: ClientUserSettings, newSettings: ClientUserSettings];
   userUpdate: [oldUser: User | PartialUser, newUser: User];
@@ -6383,7 +6386,10 @@ export interface WebhookFetchMessageOptions {
 }
 
 export interface WebhookMessageCreateOptions
-  extends Omit<MessageCreateOptions, 'nonce' | 'reply' | 'stickers' | 'forward' | 'sharedClientTheme'> {
+  extends Omit<
+    MessageCreateOptions,
+    'nonce' | 'enforceNonce' | 'reply' | 'stickers' | 'forward' | 'sharedClientTheme'
+  > {
   embeds?: readonly (JSONEncodable<APIEmbed> | APIEmbed)[];
   components?: readonly (
     | JSONEncodable<APIMessageTopLevelComponent>

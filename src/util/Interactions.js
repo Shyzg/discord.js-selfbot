@@ -241,6 +241,7 @@ function sendInteraction(client, body, { message = null } = {}) {
         finish(null, reply);
         return;
       }
+      edited = null;
       placeholder = reply;
       wait(DEFERRED_TIMEOUT, () => finish(null, placeholder));
     };
@@ -261,7 +262,6 @@ function sendInteraction(client, body, { message = null } = {}) {
       }
       if (message?.id !== data.id) return;
       const channel = client.channels.cache.get(data.channel_id);
-      if (!channel) return;
       const updated = patchEdit(message, data, channel);
       if (acknowledged) finish(null, updated);
       else edited = updated;
@@ -271,13 +271,13 @@ function sendInteraction(client, body, { message = null } = {}) {
       switch (event) {
         case 'INTERACTION_CREATE':
           if (data.nonce !== nonce) return;
-          interactionId = data.id;
-          if (early.has(interactionId)) onReply(early.get(interactionId));
+          interactionId = data.id ?? null;
+          if (interactionId !== null && early.has(interactionId)) onReply(early.get(interactionId));
           early.clear();
           break;
         case 'INTERACTION_SUCCESS':
           if (acknowledged || !ours(data)) return;
-          interactionId ??= data.id;
+          interactionId ??= data.id ?? null;
           acknowledged = true;
           if (interactionId !== null && early.has(interactionId)) {
             const reply = early.get(interactionId);
@@ -286,17 +286,27 @@ function sendInteraction(client, body, { message = null } = {}) {
             return;
           }
           early.clear();
-          if (edited) finish(null, edited);
-          else if (!placeholder) wait(SUCCESS_GRACE, () => finish(null, null));
+          if (!placeholder) {
+            if (edited) finish(null, edited);
+            else wait(SUCCESS_GRACE, () => finish(null, null));
+          }
           break;
         case 'INTERACTION_FAILURE':
           if (ours(data)) finish(new DiscordjsError(ErrorCodes.InteractionFailed, data.reason_code));
           break;
         case 'INTERACTION_MODAL_CREATE':
-          if (ours(data)) finish(null, new Modal(client, data));
+          if (ours(data)) {
+            finish(null, new Modal(client, { guild_id: body.guild_id, channel_id: body.channel_id, ...data }));
+          }
           break;
         case 'MESSAGE_UPDATE':
           onEdit(data);
+          break;
+        case 'MESSAGE_DELETE':
+          if (placeholder && data.id === placeholder.id) finish(null, null);
+          break;
+        case 'MESSAGE_DELETE_BULK':
+          if (placeholder && data.ids?.includes(placeholder.id)) finish(null, null);
           break;
         default:
       }
@@ -466,8 +476,11 @@ function fillModalComponent(component, values) {
   const hasValue = Object.hasOwn(values, component.custom_id);
   const raw = hasValue ? values[component.custom_id] : undefined;
   if (MultiValueModalTypes.includes(component.type)) {
-    const list =
-      raw === undefined || raw === null
+    const list = !hasValue
+      ? (component.options?.filter(option => option.default).map(option => option.value) ??
+        component.default_values?.map(entry => entry.id) ??
+        [])
+      : raw === undefined || raw === null
         ? []
         : [raw]
             .flat()
@@ -482,7 +495,7 @@ function fillModalComponent(component, values) {
     return {
       type: component.type,
       custom_id: component.custom_id,
-      value: hasValue ? (raw ?? null) : (component.value ?? null),
+      value: hasValue ? (raw ?? null) : (component.options?.find(option => option.default)?.value ?? null),
     };
   }
   return {
@@ -504,7 +517,7 @@ async function submitModal(modal, values) {
   return sendInteraction(modal.client, {
     type: InteractionType.ModalSubmit,
     application_id: modal.applicationId,
-    guild_id: modal.channel?.guildId ?? undefined,
+    guild_id: modal.guildId ?? modal.channel?.guildId ?? undefined,
     channel_id: modal.channelId,
     data: {
       id: modal.id,

@@ -1714,9 +1714,12 @@ declare const scheduledEventManager: GuildScheduledEventManager;
     expectType<Collection<string, ClientSession>>(newSessions);
   });
   client.on('userNoteUpdate', (noteUser, oldNote, newNote) => {
-    expectType<User>(noteUser);
+    expectType<User | PartialUser>(noteUser);
     expectType<string | null>(oldNote);
     expectType<string | null>(newNote);
+  });
+  client.on(Events.Raw, (_packet, shardId) => {
+    expectType<number>(shardId);
   });
   client.on('userPresenceUpdate', (oldPresence, newPresence) => {
     expectType<Presence | null>(oldPresence);

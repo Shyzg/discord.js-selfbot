@@ -101,6 +101,9 @@ class Collector extends EventEmitter {
      * @type {?number}
      */
     this.lastCollectedTimestamp = null;
+
+    this._onClientDestroy = () => this.stop('clientDestroy');
+    this.client._pendingWaits?.add(this._onClientDestroy);
   }
 
   /**
@@ -214,6 +217,8 @@ class Collector extends EventEmitter {
    */
   stop(reason = 'user') {
     if (this.ended) return;
+
+    this.client._pendingWaits?.delete(this._onClientDestroy);
 
     if (this._timeout) {
       clearTimeout(this._timeout);

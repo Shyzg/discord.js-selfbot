@@ -334,9 +334,12 @@ class MessageManager extends CachedManager {
     emoji = resolvePartialEmoji(emoji);
     if (!emoji) throw new DiscordjsTypeError(ErrorCodes.EmojiType);
 
-    const emojiId = emoji.id
-      ? `${emoji.animated ? 'a:' : ''}${emoji.name}:${emoji.id}`
-      : encodeURIComponent(emoji.name);
+    const cached = emoji.id ? this.client._findGuildEmoji(emoji.id) : null;
+    const emojiId = cached
+      ? cached.identifier
+      : emoji.id
+        ? `${emoji.animated ? 'a:' : ''}${emoji.name ?? '_'}:${emoji.id}`
+        : encodeURIComponent(emoji.name);
 
     await this.client.rest.put(Routes.channelMessageOwnReaction(this.channel.id, message, emojiId));
   }

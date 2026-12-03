@@ -98,7 +98,7 @@ class ViewerMediaConnection extends MediaConnection {
           quality: layer.quality ?? 100,
         }))
       : data.video_ssrc
-        ? [{ ssrc: data.video_ssrc, rtx: (data.video_ssrc + 1) >>> 0, quality: 100 }]
+        ? [{ ssrc: data.video_ssrc, rtx: data.rtx_ssrc ?? (data.video_ssrc + 1) >>> 0, quality: 100 }]
         : [];
     const ssrcs = videos.map(video => video.ssrc);
     for (const [ssrc, id] of this.videoUsers) if (id === data.user_id && !ssrcs.includes(ssrc)) this.forgetVideo(ssrc);

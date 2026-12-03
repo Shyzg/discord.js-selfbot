@@ -34,7 +34,6 @@ function readVarint(buffer, offset) {
   let count = 0;
   do {
     if (offset >= buffer.length) throw new RangeError('Truncated protobuf varint');
-    if (count === 10) throw new RangeError('Protobuf varint too long');
     byte = buffer[offset++];
     if (count === 9 && byte > 1) throw new RangeError('Protobuf varint overflow');
     value |= BigInt(byte & 0x7f) << shift;

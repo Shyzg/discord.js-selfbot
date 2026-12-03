@@ -177,11 +177,16 @@ class GuildMemberManager extends CachedManager {
     if (typeof limit !== 'number' || !Number.isFinite(limit) || limit < 1) {
       throw new DiscordjsTypeError(ErrorCodes.ClientInvalidOption, 'limit', 'a positive finite number');
     }
+    const lifecycle = this.client._lifecycleId;
     let current;
     let settled = false;
     const run = () =>
       new Promise((resolve, reject) => {
-        if (this.client._destroyed) {
+        if (
+          this.client._destroyed ||
+          this.client._lifecycleId !== lifecycle ||
+          this.client.guilds.cache.get(this.guild.id) !== this.guild
+        ) {
           settled = true;
           if (this._memberListQueue === current) this._memberListQueue = null;
           reject(new Error('Client was destroyed before member list fetch completed.'));

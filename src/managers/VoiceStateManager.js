@@ -26,7 +26,7 @@ class VoiceStateManager extends CachedManager {
 
   _add(data, cache = true) {
     const existing = this.cache.get(data.user_id);
-    if (existing) return existing._patch(data);
+    if (existing) return (cache ? existing : existing._clone())._patch(data);
 
     const entry = new this.holds(this.guild, data);
     if (cache) this.cache.set(data.user_id, entry);

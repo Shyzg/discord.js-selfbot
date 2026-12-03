@@ -4,7 +4,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { ChannelType } = require('discord-api-types/v10');
-const { Client, Events, ReactionEmoji } = require('../src');
+const { Client, Events, ReactionEmoji, Status } = require('../src');
 const handlers = require('../src/client/websocket/handlers');
 const reactionAddHandler = handlers.MESSAGE_REACTION_ADD;
 const reactionRemoveHandler = handlers.MESSAGE_REACTION_REMOVE;
@@ -134,4 +134,69 @@ test('removing the logged-in user reaction decrements counts, updates burst stat
   });
   assert.equal(reaction.count, 1);
   assert.equal(reaction.countDetails.normal, 1);
+});
+
+test('MESSAGE_REACTION_ADD through ws.handlePacket with a shard emits MessageReactionAdd and feeds ReactionCollector', async () => {
+  const client = new Client();
+  client.user = { id: '1' };
+  client.ws.status = Status.Ready;
+  client.guilds._add({
+    id: '10',
+    properties: { name: 'G' },
+    channels: [{ id: '20', type: ChannelType.GuildText, name: 'general' }],
+  });
+  const msg = client.channels.cache
+    .get('20')
+    .messages._add({ id: '30', channel_id: '20', author: { id: '2', username: 'a' }, content: 'hi', type: 0 });
+
+  let emitted = 0;
+  client.on(Events.MessageReactionAdd, () => emitted++);
+  const collector = msg.createReactionCollector();
+  let collected = 0;
+  collector.on('collect', () => collected++);
+
+  client.ws.handlePacket(
+    {
+      t: 'MESSAGE_REACTION_ADD',
+      d: {
+        channel_id: '20',
+        message_id: '30',
+        guild_id: '10',
+        user_id: '2',
+        emoji: { id: null, name: '👍' },
+        member: { user: { id: '2', username: 'a' }, roles: [] },
+      },
+    },
+    { id: 0 },
+  );
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(emitted, 1);
+  assert.equal(collected, 1);
+  collector.stop();
+});
+
+test('MessageManager#react and Message#react resolve custom emoji Snowflake IDs without sending undefined:<id>', async () => {
+  const client = new Client();
+  client.user = { id: '1' };
+  client.guilds._add({
+    id: '10',
+    properties: { name: 'G' },
+    channels: [{ id: '20', type: ChannelType.GuildText, name: 'general' }],
+    emojis: [{ id: '123456789012345678', name: 'party', animated: true }],
+  });
+  const ch = client.channels.cache.get('20');
+  const msg = ch.messages._add({ id: '30', channel_id: '20', author: { id: '2', username: 'a' }, content: 'hi' });
+  const routes = [];
+  client.rest.put = async route => {
+    routes.push(route);
+  };
+
+  const cachedReaction = await msg.react('123456789012345678');
+  await ch.messages.react('30', '987654321098765432');
+
+  assert.equal(routes[0], '/channels/20/messages/30/reactions/a%3Aparty%3A123456789012345678/@me');
+  assert.equal(routes[1], '/channels/20/messages/30/reactions/_%3A987654321098765432/@me');
+  assert.equal(cachedReaction.emoji.name, 'party');
+  assert.equal(cachedReaction.emoji.animated, true);
 });

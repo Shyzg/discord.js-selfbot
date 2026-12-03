@@ -123,19 +123,18 @@ class ReactionCollector extends Collector {
   }
 
   /**
-   * Handles a reaction deletion for possible disposal.
-   * @param {MessageReaction} reaction The reaction to possibly dispose of
+   * Handles a reaction removal, checking the collector filter before emitting `remove` or disposing.
+   * @param {MessageReaction} reaction The reaction that was removed
    * @param {User} user The user that removed the reaction
-   * @returns {?(Snowflake|string)}
+   * @returns {Promise<void>}
    */
-  dispose(reaction, user) {
-    /**
-     * Emitted when the reaction had all the users removed and the `dispose` option is set to true.
-     * @event ReactionCollector#dispose
-     * @param {MessageReaction} reaction The reaction that was disposed of
-     * @param {User} user The user that removed the reaction
-     */
-    if (reaction.message.id !== this.message.id) return null;
+  async handleDispose(reaction, user) {
+    if (!this.options.dispose || this.ended) return;
+    if (reaction.message.id !== this.message.id) return;
+
+    const key = ReactionCollector.key(reaction);
+    if (!this.collected.has(key)) return;
+    if (!(await this.filter(reaction, user, this.collected)) || this.ended) return;
 
     /**
      * Emitted when the reaction had one user removed and the `dispose` option is set to true.
@@ -143,9 +142,31 @@ class ReactionCollector extends Collector {
      * @param {MessageReaction} reaction The reaction that was removed
      * @param {User} user The user that removed the reaction
      */
-    if (this.collected.has(ReactionCollector.key(reaction)) && this.users.has(user.id)) {
+    if (this.collected.has(key) && this.users.has(user.id)) {
       this.emit('remove', reaction, user);
     }
+
+    const dispose = this.dispose(reaction, user);
+    if (!dispose || this.ended || !this.collected.has(dispose)) return;
+    this.collected.delete(dispose);
+
+    /**
+     * Emitted when the reaction had all the users removed and the `dispose` option is set to true.
+     * @event ReactionCollector#dispose
+     * @param {MessageReaction} reaction The reaction that was disposed of
+     * @param {User} user The user that removed the reaction
+     */
+    this.emit('dispose', reaction, user);
+    this.checkEnd();
+  }
+
+  /**
+   * Handles a reaction deletion for possible disposal.
+   * @param {MessageReaction} reaction The reaction to possibly dispose of
+   * @returns {?(Snowflake|string)}
+   */
+  dispose(reaction) {
+    if (reaction.message.id !== this.message.id) return null;
     return reaction.count ? null : ReactionCollector.key(reaction);
   }
 

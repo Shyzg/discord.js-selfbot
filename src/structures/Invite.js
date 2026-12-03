@@ -187,11 +187,12 @@ class Invite extends Base {
        * The channel this invite is for
        * @type {?BaseChannel}
        */
-      this.channel =
-        this.client.channels._add(data.channel, this.guild, { cache: false }) ??
-        this.client.channels.resolve(this.channelId);
+      this.channel = data.channel
+        ? (this.client.channels._add(data.channel, this.guild, { cache: false }) ??
+          this.client.channels.resolve(this.channelId))
+        : null;
 
-      this.channelId ??= data.channel.id;
+      this.channelId ??= data.channel?.id ?? null;
     }
 
     if ('created_at' in data) {
