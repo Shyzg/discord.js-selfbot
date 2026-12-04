@@ -5,6 +5,19 @@ const Events = require('../../../util/Events');
 let ClientUser;
 
 module.exports = (client, { d: data }, shard) => {
+  // AUTH_TOKEN_REFRESH (capability 1 << 8): Discord may issue a refreshed auth token in READY.
+  if (typeof data.auth_token === 'string' && data.auth_token) {
+    client.token = data.auth_token;
+    client.rest.setToken(data.auth_token);
+  }
+  if (typeof data.user?.locale === 'string' && data.user.locale) {
+    client._setUserLocale?.(data.user.locale);
+  }
+  if (typeof data.apex_experiments?.installation === 'string' && data.apex_experiments.installation) {
+    client._setInstallationId?.(data.apex_experiments.installation);
+  }
+  client._ackToken = null;
+
   if (client.user && client.user.id === data.user.id) {
     client.user._patch(data.user);
   } else {

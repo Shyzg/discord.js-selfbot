@@ -305,7 +305,7 @@ class StreamManager extends BaseManager {
   }
 
   _createConnection(options) {
-    return new MediaConnection(options);
+    return new MediaConnection({ ...options, client: this.client });
   }
 
   async _open(session) {

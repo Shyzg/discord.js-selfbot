@@ -8,6 +8,8 @@ const { isIPv4 } = require('node:net');
 const timers = require('node:timers');
 const { DaveSession, loadDavey } = require('./Dave');
 const { RtpCrypto, isRtcp } = require('./Rtp');
+const { buildWebSocketHeaders } = require('../../../util/UserProperties');
+const { isNativeWebSocket } = require('../../../util/UserTransport');
 
 const VoiceOpcodes = {
   Identify: 0,
@@ -129,7 +131,14 @@ class MediaConnection extends EventEmitter {
    * Opens the voice gateway WebSocket.
    */
   connect() {
-    const ws = new WebSocket(`wss://${this.options.endpoint}/?v=8`);
+    const url = `wss://${this.options.endpoint}/?v=8`;
+    const client = this.options.client;
+    const useSessionWs = isNativeWebSocket() && client?._userTransport && !client._hasCustomMakeRequest;
+    const ws = useSessionWs
+      ? client._createGatewayWebSocket(url)
+      : new WebSocket(url, {
+          headers: client?._getWebSocketHeaders?.({ includeCookies: true }) ?? buildWebSocketHeaders(),
+        });
     ws.binaryType = 'arraybuffer';
     ws.addEventListener('open', () => {
       if (!this.closed) this.identify();

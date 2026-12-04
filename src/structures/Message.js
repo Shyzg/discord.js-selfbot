@@ -923,7 +923,7 @@ class Message extends Base {
       data = MessagePayload.create(this, options, {
         reply: {
           messageReference: this,
-          failIfNotExists: options?.failIfNotExists ?? this.client.options.failIfNotExists,
+          ...(options?.failIfNotExists !== undefined ? { failIfNotExists: options.failIfNotExists } : {}),
         },
       });
     }

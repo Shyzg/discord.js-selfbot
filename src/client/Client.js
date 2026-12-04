@@ -33,7 +33,7 @@ const IntentsBitField = require('../util/IntentsBitField');
 const { clearInteractions } = require('../util/Interactions');
 const Status = require('../util/Status');
 const Sweepers = require('../util/Sweepers');
-const { stripRequestBody } = require('../util/UserProperties');
+const { ContextProperties, stripRequestBody } = require('../util/UserProperties');
 
 /**
  * The main hub for interacting with the Discord API, and the starting point for any bot.
@@ -225,6 +225,48 @@ class Client extends BaseClient {
   }
 
   /**
+   * Refreshes the live web-client build number/Chrome version and validates the token over REST via
+   * `GET /users/@me?with_analytics_token=true` (matching discord.py-self's `static_login`), priming
+   * Cloudflare/Discord session cookies (`__dcfduid`, `__sdcfduid`) and syncing `X-Discord-Locale` before
+   * opening the Gateway WebSocket.
+   * @returns {Promise<void>}
+   * @private
+   */
+  async _prepareUserSession() {
+    if (typeof this.rest?.get !== 'function') return;
+    await this._refreshLiveFingerprint();
+    try {
+      const me = await this.rest.get(Routes.user(), {
+        query: makeURLSearchParams({ with_analytics_token: true }),
+      });
+      if (typeof me?.locale === 'string' && me.locale) this._setUserLocale(me.locale);
+    } catch (error) {
+      if (error?.status === 401) throw new DiscordjsError(ErrorCodes.TokenInvalid);
+      throw error;
+    }
+  }
+
+  /**
+   * Fetches an unauthenticated Discord `X-Fingerprint` via `GET /experiments` (and refreshes live build info /
+   * cookies) prior to `/auth/*` requests, as required by docs.discord.food/authentication.
+   * @returns {Promise<?string>}
+   * @private
+   */
+  async _fetchAuthFingerprint() {
+    if (typeof this.rest?.get !== 'function') return null;
+    await this._refreshLiveFingerprint();
+    try {
+      const data = await this.rest.get('/experiments', {
+        auth: false,
+        headers: { 'X-Context-Properties': ContextProperties.EMPTY },
+      });
+      return typeof data?.fingerprint === 'string' && data.fingerprint ? data.fingerprint : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * Logs the client in, establishing a WebSocket connection to Discord.
    * @param {string} [token=this.token] Token of the account to log in with
    * @returns {Promise<string>} Token of the account used
@@ -251,8 +293,22 @@ class Client extends BaseClient {
     this.emit(Events.Debug, 'Preparing to connect to the gateway...');
 
     try {
+      await this._prepareUserSession();
+      if (this._lifecycleId !== lifecycle) {
+        throw new Error(
+          this._destroyed
+            ? 'Client was destroyed while connecting.'
+            : 'Superseded by a new WebSocket connection attempt.',
+        );
+      }
       await this.ws.connect();
-      if (this._lifecycleId !== lifecycle) throw new Error('Client was destroyed while connecting.');
+      if (this._lifecycleId !== lifecycle) {
+        throw new Error(
+          this._destroyed
+            ? 'Client was destroyed while connecting.'
+            : 'Superseded by a new WebSocket connection attempt.',
+        );
+      }
       return this.token;
     } catch (error) {
       if (this._lifecycleId === lifecycle) await this.destroy().catch(() => {});
@@ -279,9 +335,14 @@ class Client extends BaseClient {
    */
   async normalLogin(login, password, { totpSecret, captcha, mfa } = {}) {
     const lifecycle = this._lifecycleId;
+    const fingerprint = await this._fetchAuthFingerprint();
+    if (this._lifecycleId !== lifecycle) {
+      throw new Error('Client was destroyed before login completed.');
+    }
+    const headers = fingerprint ? { 'X-Fingerprint': fingerprint } : undefined;
     const body = { login, password, undelete: false, login_source: null, gift_code_sku_id: null };
-    const token = await this._captchaRequest('post', '/auth/login', { body, auth: false }, captcha)
-      .then(data => this._completeMfa(data, { totpSecret, mfa }))
+    const token = await this._captchaRequest('post', '/auth/login', { body, auth: false, headers }, captcha)
+      .then(data => this._completeMfa(data, { totpSecret, mfa, headers }))
       .catch(stripRequestBody);
     if (this._lifecycleId !== lifecycle) {
       throw new Error('Client was destroyed before login completed.');
@@ -317,16 +378,16 @@ class Client extends BaseClient {
   /**
    * Redeems an MFA ticket for a token when the login response requires two-factor authentication.
    * @param {Object} data The login response
-   * @param {Object} options `{ totpSecret, mfa }`
+   * @param {Object} options `{ totpSecret, mfa, headers }`
    * @returns {Promise<string>} The account token
    * @private
    */
-  async _completeMfa(data, { totpSecret, mfa }) {
+  async _completeMfa(data, { totpSecret, mfa, headers }) {
     if (!data.mfa) return data.token;
     // A stored TOTP secret resolves the common case automatically, without an mfa handler.
     if (totpSecret && data.totp) {
       const { generateTotp } = require('./Totp');
-      return this._submitMfa('totp', generateTotp(totpSecret), data);
+      return this._submitMfa('totp', generateTotp(totpSecret), data, headers);
     }
     if (!mfa) {
       const available = ['totp', 'sms', 'backup', 'webauthn'].filter(name => data[name]);
@@ -339,12 +400,14 @@ class Client extends BaseClient {
       backup: Boolean(data.backup),
       webauthn: Boolean(data.webauthn),
       sendSms: () =>
-        this.rest.post('/auth/mfa/sms/send', { body: { ticket: data.ticket }, auth: false }).catch(stripRequestBody),
+        this.rest
+          .post('/auth/mfa/sms/send', { body: { ticket: data.ticket }, auth: false, headers })
+          .catch(stripRequestBody),
     });
     if (!['totp', 'sms', 'backup'].includes(method)) {
       throw new DiscordjsTypeError(ErrorCodes.ClientInvalidOption, 'mfa method', "one of 'totp', 'sms', 'backup'");
     }
-    return this._submitMfa(method, code, data);
+    return this._submitMfa(method, code, data, headers);
   }
 
   /**
@@ -352,10 +415,11 @@ class Client extends BaseClient {
    * @param {string} method The MFA method (`totp`, `sms` or `backup`)
    * @param {string} code The MFA code
    * @param {Object} data The login response carrying the ticket
+   * @param {Object<string, string>} [headers] Auth flow headers (e.g. `X-Fingerprint`)
    * @returns {Promise<string>} The account token
    * @private
    */
-  async _submitMfa(method, code, data) {
+  async _submitMfa(method, code, data, headers) {
     const { token } = await this.rest.post(`/auth/mfa/${method}`, {
       body: {
         code,
@@ -365,6 +429,7 @@ class Client extends BaseClient {
         gift_code_sku_id: null,
       },
       auth: false,
+      headers,
     });
     return token;
   }
@@ -415,7 +480,12 @@ class Client extends BaseClient {
   async passkeyLogin(passkey) {
     const lifecycle = this._lifecycleId;
     const { buildAssertion } = require('./Passkey');
-    const start = await this.rest.post('/auth/conditional/start', { auth: false });
+    const fingerprint = await this._fetchAuthFingerprint();
+    if (this._lifecycleId !== lifecycle) {
+      throw new Error('Client was destroyed before login completed.');
+    }
+    const headers = fingerprint ? { 'X-Fingerprint': fingerprint } : undefined;
+    const start = await this.rest.post('/auth/conditional/start', { auth: false, headers });
     if (this._lifecycleId !== lifecycle) {
       throw new Error('Client was destroyed before login completed.');
     }
@@ -424,6 +494,7 @@ class Client extends BaseClient {
     const { token } = await this.rest
       .post('/auth/conditional/finish', {
         auth: false,
+        headers,
         body: { credential, ticket: start.ticket },
       })
       .catch(stripRequestBody);
@@ -541,7 +612,15 @@ class Client extends BaseClient {
     if (!code) throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'invite', 'InviteResolvable');
     const sessionId = this.ws.shards.first()?.sessionInfo?.sessionId;
     const body = sessionId ? { session_id: sessionId } : {};
-    const data = await this._captchaRequest('post', Routes.invite(code), { body }, captcha);
+    const inviteObj = invite && typeof invite === 'object' ? invite : null;
+    const headers = {
+      'X-Context-Properties': ContextProperties.acceptInvite({
+        guildId: inviteObj?.guild?.id ?? inviteObj?.guildId,
+        channelId: inviteObj?.channel?.id ?? inviteObj?.channelId,
+        channelType: inviteObj?.channel?.type,
+      }),
+    };
+    const data = await this._captchaRequest('post', Routes.invite(code), { body, headers }, captcha);
     const guildId = data.guild?.id ?? data.guild_id;
     const joined = guildId
       ? await this._waitForCreate(Events.GuildCreate, guildId, this.guilds)

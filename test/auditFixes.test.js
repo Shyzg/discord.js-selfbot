@@ -193,7 +193,8 @@ test('MessagePayload auto-generates a snowflake nonce on user sends but not on e
 
   const sendBody = MessagePayload.create(dm, 'hi').resolveBody().body;
   assert.match(sendBody.nonce, /^\d+$/);
-  assert.equal(sendBody.enforce_nonce, true);
+  assert.equal(sendBody.enforce_nonce, undefined);
+  assert.equal(sendBody.mobile_network_type, 'unknown');
 
   const optOutBody = MessagePayload.create(dm, { content: 'hi', enforceNonce: false }).resolveBody().body;
   assert.equal(optOutBody.nonce, undefined);
@@ -202,6 +203,7 @@ test('MessagePayload auto-generates a snowflake nonce on user sends but not on e
   const editBody = MessagePayload.create(dm.messages, 'edited').resolveBody().body;
   assert.equal(editBody.nonce, undefined);
   assert.equal(editBody.enforce_nonce, undefined);
+  assert.equal(editBody.mobile_network_type, undefined);
 
   const webhook = new WebhookClient({ id: '1', token: 'tok' });
   const webhookBody = MessagePayload.create(webhook, 'hook').resolveBody().body;
@@ -402,7 +404,17 @@ test('Guild defaults shardId to 0 when constructed from REST payloads without sh
 });
 
 test('MessagePayload inherits client.options.enforceNonce when caller passes an explicit nonce', async () => {
-  const client = new Client();
+  const defaultClient = new Client();
+  const defaultDm = defaultClient.channels._add({
+    id: '9',
+    type: ChannelType.DM,
+    recipients: [{ id: '2', username: 'bob' }],
+  });
+  const defaultWithNonce = MessagePayload.create(defaultDm, { content: 'hi', nonce: '123456' }).resolveBody().body;
+  assert.equal(defaultWithNonce.nonce, '123456');
+  assert.equal(defaultWithNonce.enforce_nonce, undefined);
+
+  const client = new Client({ enforceNonce: true });
   const dm = client.channels._add({ id: '10', type: ChannelType.DM, recipients: [{ id: '2', username: 'bob' }] });
 
   const withNonce = MessagePayload.create(dm, { content: 'hi', nonce: '123456' }).resolveBody().body;
@@ -419,10 +431,14 @@ test('MessagePayload inherits client.options.enforceNonce when caller passes an 
   const disabledBody = MessagePayload.create(dm2, { content: 'hi', nonce: '123456' }).resolveBody().body;
   assert.equal(disabledBody.nonce, '123456');
   assert.equal(disabledBody.enforce_nonce, undefined);
-  assert.throws(() => MessagePayload.create(dm2, { content: 'hi', enforceNonce: true }).resolveBody(), {
+  const optInBody = MessagePayload.create(dm2, { content: 'hi', enforceNonce: true }).resolveBody().body;
+  assert.match(optInBody.nonce, /^\d+$/);
+  assert.equal(optInBody.enforce_nonce, true);
+  assert.throws(() => MessagePayload.create(dm2, { content: 'hi', nonce: null, enforceNonce: true }).resolveBody(), {
     code: DiscordjsErrorCodes.MessageNonceRequired,
   });
 
+  await defaultClient.destroy();
   await client.destroy();
   await disabledClient.destroy();
 });

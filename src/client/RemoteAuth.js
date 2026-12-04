@@ -5,7 +5,8 @@ const { Buffer } = require('node:buffer');
 const { setInterval, clearInterval, setTimeout, clearTimeout } = require('node:timers');
 const { promisify } = require('node:util');
 const { DiscordjsError, ErrorCodes } = require('../errors');
-const { USER_AGENT, stripRequestBody } = require('../util/UserProperties');
+const { buildWebSocketHeaders, stripRequestBody } = require('../util/UserProperties');
+const { isNativeWebSocket } = require('../util/UserTransport');
 
 const generateKeyPairAsync = promisify(generateKeyPair);
 const REMOTE_AUTH_GATEWAY = 'wss://remote-auth-gateway.discord.gg/?v=2';
@@ -75,9 +76,12 @@ class RemoteAuth {
       this._initKeys()
         .then(() => {
           if (this.destroyed || settled) return;
-          this.ws = new WebSocket(REMOTE_AUTH_GATEWAY, {
-            headers: { Origin: 'https://discord.com', 'User-Agent': USER_AGENT },
-          });
+          const useSessionWs = isNativeWebSocket() && this.client?._userTransport && !this.client._hasCustomMakeRequest;
+          this.ws = useSessionWs
+            ? this.client._createGatewayWebSocket(REMOTE_AUTH_GATEWAY)
+            : new WebSocket(REMOTE_AUTH_GATEWAY, {
+                headers: this.client?._getWebSocketHeaders?.({ includeCookies: true }) ?? buildWebSocketHeaders(),
+              });
           this.timeout = setTimeout(
             () => fail('remote auth session timed out'),
             RemoteAuth.HANDSHAKE_TIMEOUT_MS,
@@ -166,10 +170,14 @@ class RemoteAuth {
         this.loggingIn = true;
         clearInterval(this.heartbeat);
         clearTimeout(this.timeout);
+        const fingerprint = await this.client._fetchAuthFingerprint?.();
+        if (this.destroyed) break;
+        const headers = fingerprint ? { 'X-Fingerprint': fingerprint } : undefined;
         const { encrypted_token: encryptedToken } = await this.client.rest
           .post('/users/@me/remote-auth/login', {
             body: { ticket: message.ticket },
             auth: false,
+            headers,
           })
           .catch(stripRequestBody);
         if (this.destroyed) break;

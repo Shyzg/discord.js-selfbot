@@ -316,9 +316,12 @@ class MessageManager extends CachedManager {
     // Discord requires the read-state flags whenever they differ from the stored ones: IS_GUILD_CHANNEL (1 << 0) and
     // IS_THREAD (1 << 1). shortcut: IS_MENTION_LOW_IMPORTANCE (1 << 2) is never set; compute it if acks start failing.
     const flags = (this.channel.guildId ? 1 << 0 : 0) | (this.channel.isThread() ? 1 << 1 : 0);
-    await this.client.rest.post(`${Routes.channelMessage(this.channel.id, messageId)}/ack`, {
-      body: { token: null, flags },
+    const data = await this.client.rest.post(`${Routes.channelMessage(this.channel.id, messageId)}/ack`, {
+      body: { token: this.client._ackToken ?? null, flags },
     });
+    if (data && typeof data === 'object' && 'token' in data) {
+      this.client._ackToken = data.token ?? null;
+    }
   }
 
   /**
@@ -341,7 +344,9 @@ class MessageManager extends CachedManager {
         ? `${emoji.animated ? 'a:' : ''}${emoji.name ?? '_'}:${emoji.id}`
         : encodeURIComponent(emoji.name);
 
-    await this.client.rest.put(Routes.channelMessageOwnReaction(this.channel.id, message, emojiId));
+    await this.client.rest.put(Routes.channelMessageOwnReaction(this.channel.id, message, emojiId), {
+      query: makeURLSearchParams({ type: 0 }),
+    });
   }
 
   /**

@@ -4046,7 +4046,7 @@ export class UserManager extends CachedManager<Snowflake, User, UserResolvable> 
   public notes: Collection<Snowflake, string>;
   public fetchNote(user: UserResolvable, options?: { force?: boolean }): Promise<string | null>;
   public setNote(user: UserResolvable, note: string | null): Promise<string | null>;
-  public createDM(user: UserResolvable, options?: BaseFetchOptions): Promise<DMChannel>;
+  public createDM(user: UserResolvable, options?: BaseFetchOptions & CaptchaRequestOptions): Promise<DMChannel>;
   public deleteDM(user: UserResolvable): Promise<DMChannel>;
   public fetch(user: UserResolvable, options?: BaseFetchOptions): Promise<User>;
   /** @deprecated This method is deprecated and will be removed in the next major version. Flags may still be retrieved via {@link UserManager.fetch} */
@@ -5792,8 +5792,9 @@ export interface BaseMessageOptionsWithPoll extends BaseMessageOptions {
 
 export interface MessageCreateOptions extends BaseMessageOptionsWithPoll {
   tts?: boolean;
-  nonce?: string | number;
+  nonce?: string | number | null;
   enforceNonce?: boolean;
+  captcha?: CaptchaSolver;
   reply?: ReplyOptions;
   forward?: ForwardOptions;
   stickers?: readonly StickerResolvable[];
@@ -6388,7 +6389,7 @@ export interface WebhookFetchMessageOptions {
 export interface WebhookMessageCreateOptions
   extends Omit<
     MessageCreateOptions,
-    'nonce' | 'enforceNonce' | 'reply' | 'stickers' | 'forward' | 'sharedClientTheme'
+    'nonce' | 'enforceNonce' | 'reply' | 'stickers' | 'forward' | 'sharedClientTheme' | 'captcha'
   > {
   embeds?: readonly (JSONEncodable<APIEmbed> | APIEmbed)[];
   components?: readonly (

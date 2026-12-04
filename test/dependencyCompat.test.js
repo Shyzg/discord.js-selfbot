@@ -199,6 +199,7 @@ test('re-logging in with a differing token without destroy() resets session stat
 
 test('switching accounts through READY clears old user ID, guilds, DMs, users, friends, presences and notes', async t => {
   const client = new Client();
+  client.rest.get = async () => ({ id: '1', locale: 'en-US' });
   t.mock.method(WSWebSocketManager.prototype, 'connect', async () => {});
 
   const readyPayload = (userId, username, guildId, dmId) => ({
@@ -282,6 +283,7 @@ test('switching accounts through READY clears old user ID, guilds, DMs, users, f
 
 test('retrying login() after a failed login or destroy() restarts cache and REST sweepers', async t => {
   const client = new Client();
+  client.rest.get = async () => ({ id: '1', locale: 'en-US' });
   let failOnce = true;
   t.mock.method(WSWebSocketManager.prototype, 'connect', async () => {
     if (failOnce) {

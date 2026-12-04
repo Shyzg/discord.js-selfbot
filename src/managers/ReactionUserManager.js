@@ -68,8 +68,8 @@ class ReactionUserManager extends CachedManager {
     const message = this.reaction.message;
     const route =
       userId === this.client.user.id
-        ? Routes.channelMessageOwnReaction(message.channelId, message.id, this.reaction.emoji.identifier)
-        : Routes.channelMessageUserReaction(message.channelId, message.id, this.reaction.emoji.identifier, userId);
+        ? `/channels/${message.channelId}/messages/${message.id}/reactions/${this.reaction.emoji.identifier}/0/@me`
+        : `/channels/${message.channelId}/messages/${message.id}/reactions/${this.reaction.emoji.identifier}/0/${userId}`;
     await this.client.rest.delete(route);
     return this.reaction;
   }

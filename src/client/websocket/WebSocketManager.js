@@ -1,5 +1,8 @@
 'use strict';
 
+// Must run before `@discordjs/ws` is loaded so user shards open sockets through the Chrome TLS + cookie session.
+require('../../util/UserTransport').installGatewayWebSocketHook();
+
 const EventEmitter = require('node:events');
 const process = require('node:process');
 const { setImmediate, clearTimeout } = require('node:timers');

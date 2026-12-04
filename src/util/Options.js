@@ -32,7 +32,7 @@ const { toSnakeCase } = require('./Transformers');
  * @property {WebsocketOptions} [ws] Options for the WebSocket
  * @property {RESTOptions} [rest] Options for the REST manager
  * @property {Function} [jsonTransformer] A function used to transform outgoing json data
- * @property {boolean} [enforceNonce=true] The default value for {@link MessageCreateOptions#enforceNonce}
+ * @property {boolean} [enforceNonce=false] The default value for {@link MessageCreateOptions#enforceNonce}
  */
 
 /**
@@ -56,7 +56,7 @@ const { toSnakeCase } = require('./Transformers');
  * @typedef {Object} WebsocketOptions
  * @property {number} [large_threshold] Member count above which a user account stops receiving some events for
  * guilds it has not subscribed to (25-250). Unset, the field is not sent and Discord's user default of 250 applies
- * @property {number} [version=10] The Discord gateway version to use <warn>Changing this can break the library;
+ * @property {number} [version=9] The Discord gateway version to use <warn>Changing this can break the library;
  * only set this if you know what you are doing</warn>
  */
 
@@ -73,13 +73,13 @@ class Options extends null {
       makeCache: this.cacheWithLimits(this.DefaultMakeCacheSettings),
       partials: [],
       failIfNotExists: true,
-      enforceNonce: true,
+      enforceNonce: false,
       presence: {},
       sweepers: this.DefaultSweeperSettings,
       ws: {
-        version: 10,
+        version: 9,
       },
-      rest: { ...DefaultRestOptions },
+      rest: { ...DefaultRestOptions, version: '9', globalRequestsPerSecond: 10 },
       jsonTransformer: toSnakeCase,
     };
   }

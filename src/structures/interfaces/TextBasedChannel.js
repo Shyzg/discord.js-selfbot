@@ -2,8 +2,65 @@
 
 const { Routes } = require('discord-api-types/v10');
 const Interactions = require('../../util/Interactions');
+const { ContextProperties } = require('../../util/UserProperties');
 const MessageCollector = require('../MessageCollector');
 const MessagePayload = require('../MessagePayload');
+
+/**
+ * Uploads user message files through Discord's 2-step Cloud Uploads flow (`POST /channels/:id/attachments` ->
+ * `PUT` to GCS -> JSON `attachments` with `uploaded_filename`), matching official web clients.
+ * Returns `null` if the attachments endpoint does not return slots (e.g. a mocked REST client), allowing
+ * fallback to legacy multipart upload.
+ * @param {Client} client The client
+ * @param {Snowflake} channelId Target channel id
+ * @param {Object} body Message payload body
+ * @param {RawFile[]} files Resolved files
+ * @returns {Promise<?Object>} Updated body with `uploaded_filename` attachments, or `null` to fall back
+ * @private
+ */
+async function uploadAttachmentsToCloud(client, channelId, body, files) {
+  const descriptors = files.map((file, id) => ({
+    id: String(id),
+    filename: file.name,
+    file_size: file.data.byteLength ?? file.data.length,
+  }));
+  const res = await client.rest.post(`/channels/${channelId}/attachments`, {
+    body: { files: descriptors },
+  });
+  const slots = res?.attachments;
+  if (!Array.isArray(slots) || slots.length !== files.length) return null;
+
+  const doPut =
+    client?._userTransport && !client._hasCustomMakeRequest
+      ? (url, init) => client._userTransport.makeRequest(url, init)
+      : fetch;
+
+  await Promise.all(
+    slots.map(async (slot, index) => {
+      const headers = { 'Content-Type': '' };
+      if (client?._userProperties?.userAgent) headers['User-Agent'] = client._userProperties.userAgent;
+      const uploadRes = await doPut(slot.upload_url, {
+        method: 'PUT',
+        headers,
+        body: files[index].data,
+      });
+      if (!uploadRes.ok) {
+        throw new Error(`Cloud attachment upload failed with HTTP ${uploadRes.status}`);
+      }
+    }),
+  );
+
+  const existing = Array.isArray(body.attachments) ? body.attachments : [];
+  const startIdx = existing.length - files.length;
+  const kept = startIdx > 0 ? existing.slice(0, startIdx) : [];
+  const uploaded = slots.map((slot, index) => ({
+    ...(startIdx >= 0 ? existing[startIdx + index] : {}),
+    id: String(slot.id ?? index),
+    filename: files[index].name,
+    uploaded_filename: slot.upload_filename,
+  }));
+  return { ...body, attachments: [...kept, ...uploaded] };
+}
 
 /**
  * Interface for classes that have text-channel-like features.
@@ -167,8 +224,23 @@ class TextBasedChannel {
       messagePayload = MessagePayload.create(this, options).resolveBody();
     }
 
-    const { body, files } = await messagePayload.resolveFiles();
-    const d = await this.client.rest.post(Routes.channelMessages(this.id), { body, files });
+    let { body, files } = await messagePayload.resolveFiles();
+    const headers = { 'X-Context-Properties': ContextProperties.CHAT_INPUT };
+    const captcha = messagePayload.options?.captcha;
+
+    if (files?.length) {
+      const cloudBody = await uploadAttachmentsToCloud(this.client, this.id, body, files);
+      if (cloudBody) {
+        body = cloudBody;
+        files = undefined;
+      }
+    }
+
+    const requestOptions = files?.length ? { body, files, headers } : { body, headers };
+    const d =
+      typeof this.client._captchaRequest === 'function'
+        ? await this.client._captchaRequest('post', Routes.channelMessages(this.id), requestOptions, captcha)
+        : await this.client.rest.post(Routes.channelMessages(this.id), requestOptions);
 
     return this.messages.cache.get(d.id) ?? this.messages._add(d);
   }

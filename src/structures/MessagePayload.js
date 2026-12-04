@@ -112,7 +112,7 @@ class MessagePayload {
     const tts = Boolean(this.options.tts);
 
     let nonce;
-    if (this.options.nonce !== undefined) {
+    if (this.options.nonce !== undefined && this.options.nonce !== null) {
       nonce = this.options.nonce;
       if (typeof nonce === 'number' ? !Number.isInteger(nonce) : typeof nonce !== 'string') {
         throw new DiscordjsRangeError(ErrorCodes.MessageNonceType);
@@ -120,18 +120,21 @@ class MessagePayload {
     }
 
     const isEdit = (this.isMessage && !this.options.reply) || this.isMessageManager;
-    const defaultEnforceNonce = !isWebhook && !isEdit && this.target.client.options.enforceNonce;
+    const isUserCreate = !isWebhook && !isEdit;
+    const defaultEnforceNonce = isUserCreate && Boolean(this.target.client.options.enforceNonce);
     let enforce_nonce = Boolean(this.options.enforceNonce ?? (nonce !== undefined && defaultEnforceNonce));
 
-    // If `nonce` isn't provided on a user message send/reply, generate a snowflake nonce & set `enforce_nonce`
-    // (matching Discord's web client) unless `enforceNonce` is explicitly set to `false`.
-    if (nonce === undefined) {
-      if (defaultEnforceNonce && this.options.enforceNonce !== false) {
+    // User clients always include a snowflake `nonce` on message create/reply (unless opted out with `nonce: null`
+    // or `enforceNonce: false`), while omitting bot-v10 `enforce_nonce` unless explicitly enabled.
+    if (nonce === undefined && this.options.nonce !== null) {
+      if (isUserCreate && this.options.enforceNonce !== false) {
         nonce = DiscordSnowflake.generate().toString();
-        enforce_nonce = true;
+        if (defaultEnforceNonce && this.options.enforceNonce === undefined) enforce_nonce = true;
       } else if (enforce_nonce) {
         throw new DiscordjsError(ErrorCodes.MessageNonceRequired);
       }
+    } else if (nonce === undefined && enforce_nonce) {
+      throw new DiscordjsError(ErrorCodes.MessageNonceRequired);
     }
 
     // User accounts cannot send embeds or components (bot-only); fail clearly instead of Discord's 50006/50035.
@@ -180,9 +183,15 @@ class MessagePayload {
       }
       const message_id = this.isMessage ? (reference.id ?? reference) : this.target.messages.resolveId(reference);
       if (message_id) {
+        const channel_id = reference.channelId ?? (this.isMessage ? this.target.channelId : this.target.id);
+        const guild_id = reference.guildId ?? this.target.guildId ?? undefined;
+        const failIfNotExists = this.options.reply.failIfNotExists;
         message_reference = {
+          type: MessageReferenceType.Default,
           message_id,
-          fail_if_not_exists: this.options.reply.failIfNotExists ?? this.target.client.options.failIfNotExists,
+          ...(channel_id ? { channel_id } : {}),
+          ...(guild_id ? { guild_id } : {}),
+          ...(failIfNotExists !== undefined ? { fail_if_not_exists: failIfNotExists } : {}),
         };
       }
     }
@@ -249,6 +258,7 @@ class MessagePayload {
       tts,
       nonce,
       enforce_nonce: enforce_nonce || undefined,
+      mobile_network_type: isUserCreate ? 'unknown' : undefined,
       embeds: this.options.embeds?.map(embed =>
         isJSONEncodable(embed) ? embed.toJSON() : this.target.client.options.jsonTransformer(embed),
       ),

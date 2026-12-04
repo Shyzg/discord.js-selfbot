@@ -162,7 +162,14 @@ test('a captcha challenge is solved through the handler and retried once, or rej
   };
 
   await client.relationships.addFriend('8', { captcha: async ({ captcha_sitekey: site }) => `solved-${site}` });
-  assert.deepEqual(headers, [undefined, { 'x-captcha-key': 'solved-site', 'x-captcha-rqtoken': 'rq' }]);
+  assert.deepEqual(headers, [
+    { 'X-Context-Properties': 'eyJsb2NhdGlvbiI6IlVzZXIgUHJvZmlsZSJ9' },
+    {
+      'X-Context-Properties': 'eyJsb2NhdGlvbiI6IlVzZXIgUHJvZmlsZSJ9',
+      'x-captcha-key': 'solved-site',
+      'x-captcha-rqtoken': 'rq',
+    },
+  ]);
 
   challenge = true;
   await assert.rejects(client.relationships.addFriend('8'), { code: 'CaptchaRequired' });
