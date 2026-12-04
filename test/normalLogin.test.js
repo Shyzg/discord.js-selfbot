@@ -226,6 +226,7 @@ test('generateTotp matches RFC 6238 SHA-1 test vectors and rejects invalid base3
 
 test('Client#login strips Bot/Bearer prefix and destroys client when ws.connect fails', async () => {
   const client = new Client();
+  client.rest.get = async () => ({ id: '1', locale: 'en-US' });
   let destroyed = false;
   const origDestroy = client.destroy.bind(client);
   client.destroy = async () => {

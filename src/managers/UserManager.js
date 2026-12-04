@@ -9,6 +9,7 @@ const { Message } = require('../structures/Message');
 const ThreadMember = require('../structures/ThreadMember');
 const User = require('../structures/User');
 const Events = require('../util/Events');
+const { ContextProperties } = require('../util/UserProperties');
 const { emitDeprecationWarningForUserFetchFlags } = require('../util/Util');
 
 /**
@@ -133,7 +134,7 @@ class UserManager extends CachedManager {
    * @param {BaseFetchOptions} [options] Additional options for this fetch
    * @returns {Promise<DMChannel>}
    */
-  async createDM(user, { cache = true, force = false } = {}) {
+  async createDM(user, { cache = true, force = false, captcha } = {}) {
     const id = this.resolveId(user);
     if (!id) throw new DiscordjsTypeError(ErrorCodes.InvalidType, 'user', 'UserResolvable');
 
@@ -142,7 +143,14 @@ class UserManager extends CachedManager {
       if (dmChannel && !dmChannel.partial) return dmChannel;
     }
 
-    const data = await this.client.rest.post(Routes.userChannels(), { body: { recipients: [id] } });
+    const requestOptions = {
+      body: { recipients: [id] },
+      headers: { 'X-Context-Properties': ContextProperties.EMPTY },
+    };
+    const data =
+      typeof this.client._captchaRequest === 'function'
+        ? await this.client._captchaRequest('post', Routes.userChannels(), requestOptions, captcha)
+        : await this.client.rest.post(Routes.userChannels(), requestOptions);
     return this.client.channels._add(data, null, { cache });
   }
 

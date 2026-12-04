@@ -496,6 +496,7 @@ test('Auth & Gateway lifecycle: QRLogin post-destroy, mid-flight login aborts, s
 
   // 2) normalLogin and passkeyLogin abort if destroy() runs mid-flight.
   const client2 = new Client();
+  client2.rest.get = async () => ({ fingerprint: 'fp-test' });
   let resolveAuth;
   client2.rest.post = () =>
     new Promise(resolve => {
@@ -514,6 +515,7 @@ test('Auth & Gateway lifecycle: QRLogin post-destroy, mid-flight login aborts, s
   assert.equal(loginCalled, false);
 
   const client3 = new Client();
+  client3.rest.get = async () => ({ fingerprint: 'fp-test' });
   let resolveStart;
   client3.rest.post = () =>
     new Promise(resolve => {
@@ -531,6 +533,7 @@ test('Auth & Gateway lifecycle: QRLogin post-destroy, mid-flight login aborts, s
 
   // 3) destroy() unblocks a hanging ws.connect() and clears token/state even if ws.destroy() throws.
   const client4 = new Client();
+  client4.rest.get = async () => ({ id: '1', locale: 'en-US' });
   t.mock.method(WSWebSocketManager.prototype, 'connect', () => new Promise(() => {}));
   t.mock.method(WSWebSocketManager.prototype, 'destroy', async () => {
     throw new Error('ws destroy boom');
@@ -987,6 +990,7 @@ test('Collectors, LimitedCollection, O(1) DM lookup, DJSError, and private Util 
 test('Concurrent login isolation, Collector destroy/category/filter-dispose, and direct account-switch lifecycle', async () => {
   // 1) Overlapping Client#login() calls must not destroy the newer attempt.
   const loginClient = new Client();
+  loginClient.rest.get = async () => ({ id: '1', locale: 'en-US' });
   let calls = 0;
   let finishSecond;
   loginClient.ws.connect = function () {
@@ -1002,6 +1006,7 @@ test('Concurrent login isolation, Collector destroy/category/filter-dispose, and
     });
   };
   const first = assert.rejects(loginClient.login('token-1'), /Superseded/);
+  await tick();
   const second = loginClient.login('token-2');
   await tick();
   finishSecond();

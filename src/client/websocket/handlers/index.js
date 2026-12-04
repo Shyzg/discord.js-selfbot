@@ -53,6 +53,7 @@ const handlers = Object.fromEntries([
   ['MESSAGE_REACTION_REMOVE_ALL', actionHandler('MessageReactionRemoveAll')],
   ['MESSAGE_REACTION_REMOVE_EMOJI', actionHandler('MessageReactionRemoveEmoji')],
   ['MESSAGE_UPDATE', require('./MESSAGE_UPDATE')],
+  ['PASSIVE_UPDATE_V2', require('./PASSIVE_UPDATE_V2')],
   ['PRESENCE_UPDATE', actionHandler('PresenceUpdate')],
   ['RATE_LIMITED', require('./RATE_LIMITED')],
   ['READY', require('./READY')],

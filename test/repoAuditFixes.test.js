@@ -139,6 +139,7 @@ test('WebSocketManager teardown silences dead sockets, marks unrecoverable close
   // Unrecoverable close 4015 clears readyTimeout, flips isReady() to false, and lets same-token re-login emit clientReady.
   t.mock.method(WSWebSocketManager.prototype, 'connect', async () => {});
   const client2 = new Client();
+  client2.rest.get = async () => ({ id: '1', locale: 'en-US' });
   let readyCount = 0;
   client2.on(Events.ClientReady, () => readyCount++);
 

@@ -15,9 +15,12 @@ const {
   TOO_MANY_SESSIONS_CLOSE_CODE,
 } = require('../src/client/websocket/userIdentify');
 
-test('CAPABILITIES keeps cleared the bits whose events this library cannot apply correctly', () => {
-  // AUTH_TOKEN_REFRESH, DEBOUNCE_MESSAGE_REACTIONS, PASSIVE_GUILD_UPDATE_V2, CHANNEL_OBFUSCATION
-  for (const bit of [8, 13, 14, 15]) assert.equal(CAPABILITIES & (1 << bit), 0, `bit ${bit} must stay cleared`);
+test('CAPABILITIES matches discord.py-self default (22525) while keeping unhandled bits cleared', () => {
+  assert.equal(CAPABILITIES, 22525);
+  // AUTH_TOKEN_REFRESH (8) and PASSIVE_GUILD_UPDATE_V2 (14) are handled and enabled
+  for (const bit of [8, 14]) assert.notEqual(CAPABILITIES & (1 << bit), 0, `bit ${bit} must be set`);
+  // DEBOUNCE_MESSAGE_REACTIONS (13) and CHANNEL_OBFUSCATION (15) stay cleared
+  for (const bit of [13, 15]) assert.equal(CAPABILITIES & (1 << bit), 0, `bit ${bit} must stay cleared`);
 });
 
 test('a real @discordjs/ws shard sends the patched IDENTIFY (fails if ws internals change)', async () => {
@@ -70,6 +73,7 @@ test('patchUserIdentify leaves bot shards and non-IDENTIFY payloads untouched', 
 test('Client#login defaults IDENTIFY presence to web-client unknown/since:0 without mutating options.presence', async () => {
   const defaultClient = new Client();
   assert.deepEqual(defaultClient.options.presence, {});
+  defaultClient.rest.get = async () => ({ id: '1', locale: 'en-US' });
   defaultClient.ws.connect = async () => {};
   await defaultClient.login('token');
   assert.deepEqual(defaultClient.options.ws.presence, {
@@ -80,6 +84,7 @@ test('Client#login defaults IDENTIFY presence to web-client unknown/since:0 with
   });
 
   const customClient = new Client({ presence: { status: 'dnd' } });
+  customClient.rest.get = async () => ({ id: '1', locale: 'en-US' });
   customClient.ws.connect = async () => {};
   await customClient.login('token');
   assert.deepEqual(customClient.options.ws.presence, {
@@ -107,6 +112,7 @@ test('setActivity/setAFK keep the unknown status instead of switching the accoun
 
   // A presence option without a status identifies as unknown as well.
   const activityClient = new Client({ presence: { activities: [{ name: 'Spotify' }] } });
+  activityClient.rest.get = async () => ({ id: '1', locale: 'en-US' });
   activityClient.ws.connect = async () => {};
   await activityClient.login('token');
   assert.equal(activityClient.options.ws.presence.status, 'unknown');

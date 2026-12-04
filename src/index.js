@@ -1,5 +1,8 @@
 'use strict';
 
+// Must run before `@discordjs/ws` is loaded so user-account gateway sockets use the Chrome TLS + cookie session.
+require('./util/UserTransport').installGatewayWebSocketHook();
+
 function exportStar(mod, target) {
   for (const key of Object.keys(mod)) {
     if (key !== 'default' && !Object.hasOwn(target, key)) {

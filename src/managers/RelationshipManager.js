@@ -4,6 +4,7 @@ const { RelationshipType } = require('discord-api-types/v10');
 const CachedManager = require('./CachedManager');
 const { DiscordjsTypeError, ErrorCodes } = require('../errors');
 const Relationship = require('../structures/Relationship');
+const { ContextProperties } = require('../util/UserProperties');
 
 /**
  * Manages the client user's relationships (friends, blocked users and pending friend requests) and holds their cache.
@@ -131,7 +132,10 @@ class RelationshipManager extends CachedManager {
       'post',
       '/users/@me/relationships',
       // Migrated (unique) usernames have no discriminator, which Discord expects as null.
-      { body: { username: name, discriminator: discriminator && discriminator !== '0' ? discriminator : null } },
+      {
+        body: { username: name, discriminator: discriminator && discriminator !== '0' ? discriminator : null },
+        headers: { 'X-Context-Properties': ContextProperties.ADD_FRIEND },
+      },
       captcha,
     );
   }
@@ -146,7 +150,7 @@ class RelationshipManager extends CachedManager {
     await this.client._captchaRequest(
       'put',
       `/users/@me/relationships/${this._requireUserId(user)}`,
-      { body: {} },
+      { body: {}, headers: { 'X-Context-Properties': ContextProperties.USER_PROFILE } },
       captcha,
     );
   }
@@ -159,6 +163,7 @@ class RelationshipManager extends CachedManager {
   async block(user) {
     await this.client.rest.put(`/users/@me/relationships/${this._requireUserId(user)}`, {
       body: { type: RelationshipType.Blocked },
+      headers: { 'X-Context-Properties': ContextProperties.CONTEXT_MENU },
     });
   }
 
@@ -168,7 +173,9 @@ class RelationshipManager extends CachedManager {
    * @returns {Promise<void>}
    */
   async remove(user) {
-    await this.client.rest.delete(`/users/@me/relationships/${this._requireUserId(user)}`);
+    await this.client.rest.delete(`/users/@me/relationships/${this._requireUserId(user)}`, {
+      headers: { 'X-Context-Properties': ContextProperties.FRIENDS },
+    });
   }
 
   /**

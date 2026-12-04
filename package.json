@@ -58,7 +58,8 @@
     "@discordjs/util": "^1.2.0",
     "@discordjs/ws": "2.0.4",
     "@sapphire/snowflake": "4.0.0",
-    "discord-api-types": "^0.38.60"
+    "discord-api-types": "^0.38.60",
+    "wreq-js": "^3.3.0"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.8",
